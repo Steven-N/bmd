@@ -325,11 +325,8 @@ fn reload_current_file(mut s: ViewerState, push_note: bool) needs { std.sys.Fs }
     s.reload_count = s.reload_count + 1u64
     s.doc_rev = s.doc_rev + 1u64
     s.images_dirty = s.doc.image_count > 0u64
-    if push_note {
-        s.status_note = "Reloaded"
-    } else {
-        s.status_note = ""
-    }
+    s.status_note = ""
+    let _ = push_note
 }
 
 fn open_path_in_viewer(mut s: ViewerState, path: str, record_history: bool) needs { std.sys.Fs } {
@@ -456,7 +453,7 @@ fn mermaid_align(a: mermaid.TextAlign) -> ui.TextAlign {
 
 fn mermaid_font(spec: mermaid.FontSpec, scale: f32, align: mermaid.TextAlign) -> ui.Font {
     let raw_pt = if spec.size_pt > 1.0 { spec.size_pt * scale } else { 12.0 * scale }
-    let pt = if raw_pt < 9.0 { 9.0 } else { raw_pt }
+    let pt = if raw_pt < 5.0 { 5.0 } else { raw_pt }
     let face = if spec.mono {
         ui.FACE_MONO
     } else if spec.weight >= 700u16 {
@@ -923,15 +920,6 @@ fn draw_toolbar(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
             .with_color(pal.muted)
             .with_font(ui.Font.sized(11.5, ui.FACE_MONO))
     )
-    let live_st = v.style(
-        ui.Style.plain()
-            .with_bg(pal.surface_alt)
-            .with_color(pal.success)
-            .with_border(1.0, pal.border)
-            .with_radius(6.0)
-            .with_pad_xy(8.0, 4.0)
-            .with_font(ui.Font.sized(11.0, ui.FACE_MONO))
-    )
 
     v.row("toolbar", ui.Box {
         style: bar_st
@@ -952,11 +940,6 @@ fn draw_toolbar(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
             }
         }
         v.row("right", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: 8.0, align: .Center }) { mut v =>
-            let stats = "${s.doc.mermaid_count} mermaid · ${s.doc.math_count} math · offline"
-            v.text("stats", stats, meta_st)
-            if s.watch_enabled && !s.current_path.is_empty() {
-                v.text("live", "● LIVE v${s.reload_count}", live_st)
-            }
             if !s.current_path.is_empty() {
                 v.button_styled("reload", "↻", btn_st, .ReloadNow)
             }

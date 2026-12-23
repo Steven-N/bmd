@@ -78,7 +78,8 @@ jobs:
           blood build bmd.main --opt 3 -o bmd
           chmod +x bmd
           ./bmd --version
-          ./bmd -t DEMO.md > /dev/null
+          ./bmd -t examples/demo.md > /dev/null
+          ./bmd -t examples/stress.md > /dev/null
 
       - name: Package archive and checksum
         shell: bash
@@ -86,7 +87,7 @@ jobs:
           TAG="${{ steps.meta.outputs.tag }}"
           ARCHIVE="bmd-${TAG}-${{ matrix.target }}.tar.gz"
           mkdir -p dist
-          tar -czf "dist/${ARCHIVE}" bmd README.md LICENSE DEMO.md
+          tar -czf "dist/${ARCHIVE}" bmd README.md LICENSE examples
           (
             cd dist
             if command -v sha256sum >/dev/null 2>&1; then

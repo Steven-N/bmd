@@ -187,12 +187,12 @@ test "parses cli flags cleanly" {
 
 test "gui state updates, outline scroll jumps to heading, and deferred file scan populates" {
     provide { std.sys.Host } {
-        let demo_src = std.sys.Fs.read_text("DEMO.md")?
+        let demo_src = std.sys.Fs.read_text("examples/demo.md")?
         let initial_files = Vec.new<DocFile>()
-        initial_files.push(DocFile { path: "DEMO.md", rel: "DEMO.md", name: "DEMO.md" })
+        initial_files.push(DocFile { path: "examples/demo.md", rel: "demo.md", name: "demo.md" })
         let state = ViewerState.from_source(
-            "DEMO.md",
-            "DEMO.md",
+            "demo.md",
+            "examples/demo.md",
             move demo_src,
             ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: true },
             .None,
@@ -205,13 +205,12 @@ test "gui state updates, outline scroll jumps to heading, and deferred file scan
         let sc = ui.Scene.open<GuiMsg>(512u64, 1120.0, 780.0)
         sc.prefer(.Instant)
 
-        // Deferred scan populates sibling markdown files after first paint.
+        // Deferred scan populates sibling markdown files inside examples/.
         let cmds = ui.Cmds.new<GuiMsg>()
         handle_gui_msg(mut state, .DiscoverFiles, mut cmds)
         assert !state.files_pending
-        assert state.files.len() >= 2u64
+        assert state.files.len() >= 3u64
 
-        // First full layout pass with OutlineText (works identically on macOS and headless Linux CI).
         let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
 
         let scroll_id = ui.key("root").child("workspace").child("doc_scroll")
@@ -245,5 +244,54 @@ test "gui state updates, outline scroll jumps to heading, and deferred file scan
 
         handle_gui_msg(mut state, .Quit, mut cmds)
         assert !cmds.is_empty()
+    }
+}
+
+test "stress tests examples/stress.md with 6 mermaid diagrams, 10 latex equations, 9 code blocks, and deep outline jumps" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("examples/stress.md")?
+        let state = ViewerState.from_source(
+            "stress.md",
+            "examples/stress.md",
+            move src,
+            ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+            .None,
+            Vec.new<DocFile>(),
+        )
+        assert state.doc.headings.len() >= 25u64
+        assert state.doc.mermaid_count == 6u64
+        assert state.doc.math_count == 10u64
+        assert state.doc.code_count == 9u64
+
+        // Every Mermaid diagram and LaTeX equation must lay out cleanly without errors.
+        for ma in state.mermaid_assets {
+            assert ma is .Ready { scene } && !scene.labels.is_empty() && !scene.strokes.is_empty()
+        }
+        for eq in state.math_assets {
+            assert eq is .Ready { boxed } && boxed.width > 10.0 && !boxed.items.is_empty()
+        }
+
+        // Verify headless UI layout, deep Outline jump to the final anchor, and Light theme switch.
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let sc = ui.Scene.open<GuiMsg>(512u64, 1200.0, 820.0)
+        sc.prefer(.Instant)
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+
+        let scroll_id = ui.key("root").child("workspace").child("doc_scroll")
+        let cmds = ui.Cmds.new<GuiMsg>()
+        let end_block = state.doc.headings[state.doc.headings.len() - 1u64].block_index
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: end_block }, mut cmds)
+        assert apply_pending_scroll(mut state, mut sc)
+        assert sc.scroll_of(scroll_id) > 2000.0
+
+        handle_gui_msg(mut state, .ToggleTheme, mut cmds)
+        sc.invalidate()
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+
+        // Verify terminal ANSI and standalone HTML export succeed on the full stress document.
+        let ansi = render_terminal(state.source, 96u64)
+        assert ansi.contains("bmd Stress Test Document")
+        let html = render_html_standalone("stress.md", state.source, true)
+        assert html.contains("<svg")
     }
 }

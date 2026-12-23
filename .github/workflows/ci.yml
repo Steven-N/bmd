@@ -59,5 +59,6 @@ jobs:
           blood build bmd.main --opt 3 -o bmd
           ls -lh bmd
           ./bmd --version
-          ./bmd -t DEMO.md > /dev/null
-          ./bmd --html DEMO.md | grep -q "<svg"
+          ./bmd -t examples/demo.md > /dev/null
+          ./bmd -t examples/stress.md > /dev/null
+          ./bmd --html examples/stress.md | grep -q "<svg"

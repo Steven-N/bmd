@@ -2,7 +2,7 @@
 
 Welcome to **bmd**, a native Markdown viewer with built-in Mermaid diagrams, LaTeX math, syntax highlighting, and live reload.
 
-> Try editing and saving this file in your editor while `bmd DEMO.md` is open — the window refreshes automatically while keeping your place.
+> Try editing and saving this file in your editor while `bmd examples/demo.md` is open — the window refreshes automatically while keeping your place.
 
 ## Mermaid Diagrams
 
@@ -14,7 +14,7 @@ flowchart TD
     Reload --> Parse["Parse Markdown"]
     Parse --> Text["Typography & Tables"]
     Parse --> Code["Syntax Highlighting"]
-    Parse --> Diagram["Mermaid -> SVG"]
+    Parse --> Diagram["Mermaid -> Vector GPU"]
     Parse --> Math["LaTeX Math"]
     Text --> Window["Native Window"]
     Code --> Window
@@ -65,12 +65,12 @@ def quicksort(xs: list[int]) -> list[int]:
 - [x] Press **`t`** to toggle Dark and Light mode
 - [x] Press **`s`** or **`Cmd+B`** to toggle the Files & Outline sidebar
 - [x] Press **`r`** or **`Cmd+R`** to reload manually
-- [x] Click relative links like [README.md](./README.md) to open them in-app (`Backspace` returns)
+- [x] Click relative links to jump between docs (`Backspace` returns): [architecture.md](./architecture.md), [stress.md](./stress.md), [README.md](../README.md)
 - [ ] Try editing a diagram or equation above and saving
 
 | Mode | Command | Best for |
 | --- | --- | --- |
-| Desktop window | `bmd DEMO.md` | Reading docs with diagrams, math, and live reload |
-| Folder browser | `bmd ./docs` | Navigating a repo's Markdown files with fuzzy search |
-| Terminal ANSI | `bmd -t DEMO.md` | Quick previews over SSH or piped from stdin |
-| Standalone HTML | `bmd --html DEMO.md` | Sharing a single HTML file with inlined Mermaid SVGs |
+| Desktop window | `bmd examples/demo.md` | Reading docs with diagrams, math, and live reload |
+| Folder browser | `bmd examples/` | Navigating a repo's Markdown files with fuzzy search |
+| Terminal ANSI | `bmd -t examples/demo.md` | Quick previews over SSH or piped from stdin |
+| Standalone HTML | `bmd --html examples/demo.md` | Sharing a single HTML file with inlined Mermaid SVGs |
