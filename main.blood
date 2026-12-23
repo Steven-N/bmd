@@ -1,6 +1,6 @@
 namespace bmd
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 @derive(Copy, Eq)
 pub enum OutputMode {
@@ -128,16 +128,16 @@ fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-fn load_input_text(cfg: CliConfig) -> Result<(str, str, str, Vec<DocFile>), str> needs { std.sys.Fs, std.sys.Stdio } {
+fn load_input_text(cfg: CliConfig) -> Result<(str, str, str, Vec<DocFile>, bool), str> needs { std.sys.Fs, std.sys.Stdio } {
     if cfg.demo {
-        return .Ok(("Demo", "", demo_markdown(), Vec.new<DocFile>()))
+        return .Ok(("Demo", "", demo_markdown(), Vec.new<DocFile>(), false))
     }
     if cfg.target == "-" {
         let src = match read_all_stdin() {
             .Ok(s) => move s
             .Err(e) => return .Err(move e)
         }
-        return .Ok(("stdin", "", move src, Vec.new<DocFile>()))
+        return .Ok(("stdin", "", move src, Vec.new<DocFile>(), false))
     }
     if cfg.target.is_empty() {
         if !(cfg.mode is .Gui) {
@@ -145,10 +145,9 @@ fn load_input_text(cfg: CliConfig) -> Result<(str, str, str, Vec<DocFile>), str>
                 .Ok(s) => move s
                 .Err(e) => return .Err(move e)
             }
-            return .Ok(("stdin", "", move src, Vec.new<DocFile>()))
+            return .Ok(("stdin", "", move src, Vec.new<DocFile>(), false))
         }
-        // In GUI mode with no path: open README.md if present, else discover docs in `.`, else showcase demo.
-        let files = discover_markdown_files(".")
+        // In GUI mode with no path: open README.md fast and defer directory scan past first paint.
         if (std.sys.Fs.exists("README.md") ?? false) {
             let src = try {
                 std.sys.Fs.read_text("README.md")?
@@ -156,8 +155,11 @@ fn load_input_text(cfg: CliConfig) -> Result<(str, str, str, Vec<DocFile>), str>
                 std.sys.IoError { .. } => return .Err("failed to read README.md")
                 std.Malformed { .. } => return .Err("README.md is not valid UTF-8")
             }
-            return .Ok(("README.md", "README.md", move src, move files))
+            let initial = Vec.new<DocFile>()
+            initial.push(DocFile { path: "README.md", rel: "README.md", name: "README.md" })
+            return .Ok(("README.md", "README.md", move src, move initial, true))
         }
+        let files = discover_markdown_files(".")
         if !files.is_empty() {
             let first_path = files[0u64].path.clone()
             let first_name = files[0u64].name.clone()
@@ -167,9 +169,9 @@ fn load_input_text(cfg: CliConfig) -> Result<(str, str, str, Vec<DocFile>), str>
                 std.sys.IoError { .. } => return .Err("failed to read $first_path")
                 std.Malformed { .. } => return .Err("$first_path is not valid UTF-8")
             }
-            return .Ok((move first_name, move first_path, move src, move files))
+            return .Ok((move first_name, move first_path, move src, move files, false))
         }
-        return .Ok(("Demo", "", demo_markdown(), Vec.new<DocFile>()))
+        return .Ok(("Demo", "", demo_markdown(), Vec.new<DocFile>(), false))
     }
 
     if is_directory(cfg.target) {
@@ -177,7 +179,6 @@ fn load_input_text(cfg: CliConfig) -> Result<(str, str, str, Vec<DocFile>), str>
         if files.is_empty() {
             return .Err("no Markdown files found under ${cfg.target}")
         }
-        // Prefer README.md if present in the directory.
         let pick: u64 = 0u64
         for i in 0u64..files.len() {
             if files[i].name == "README.md" || files[i].name == "readme.md" {
@@ -193,7 +194,7 @@ fn load_input_text(cfg: CliConfig) -> Result<(str, str, str, Vec<DocFile>), str>
             std.sys.IoError { .. } => return .Err("failed to read $chosen_path")
             std.Malformed { .. } => return .Err("$chosen_path is not valid UTF-8")
         }
-        return .Ok((move chosen_name, move chosen_path, move src, move files))
+        return .Ok((move chosen_name, move chosen_path, move src, move files, false))
     }
 
     let src = try {
@@ -202,9 +203,12 @@ fn load_input_text(cfg: CliConfig) -> Result<(str, str, str, Vec<DocFile>), str>
         std.sys.IoError { .. } => return .Err("cannot read file: ${cfg.target}")
         std.Malformed { .. } => return .Err("file is not valid UTF-8: ${cfg.target}")
     }
-    let dir = parent_dir_or_dot(cfg.target)
-    let files = if cfg.mode is .Gui { discover_markdown_files(dir) } else { Vec.new<DocFile>() }
-    .Ok((file_basename(cfg.target), cfg.target.clone(), move src, move files))
+    let name = file_basename(cfg.target)
+    let initial = Vec.new<DocFile>()
+    if cfg.mode is .Gui {
+        initial.push(DocFile { path: cfg.target.clone(), rel: name.clone(), name: name.clone() })
+    }
+    .Ok((move name, cfg.target.clone(), move src, move initial, cfg.mode is .Gui))
 }
 
 pub fn main() -> u8 {
@@ -235,6 +239,7 @@ pub fn main() -> u8 {
         let path = move loaded.1
         let src = move loaded.2
         let files = move loaded.3
+        let defer_scan = loaded.4
 
         match cfg.mode {
             .Terminal => {
@@ -260,7 +265,7 @@ pub fn main() -> u8 {
                     move title,
                     move path,
                     move src,
-                    ViewerOptions { dark: cfg.dark, watch_enabled: cfg.watch },
+                    ViewerOptions { dark: cfg.dark, watch_enabled: cfg.watch, defer_file_scan: defer_scan },
                     stamp,
                     move files,
                 )

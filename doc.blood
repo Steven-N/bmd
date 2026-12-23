@@ -226,9 +226,7 @@ fn InlineCollector.on_event(mut c: InlineCollector, ev: md.Inline) {
                 c.sole_image_alt.push_str(s)
             } else {
                 c.non_image_text = true
-                c.plain.push_str("`")
                 c.plain.push_str(s)
-                c.plain.push_str("`")
                 c.push_run(s, .Code, "")
             }
         }

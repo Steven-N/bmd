@@ -42,21 +42,35 @@ test "extracts display math from $$ blocks" {
     assert extract_display_math("$$$$") is .None
 }
 
-test "rasterizes mermaid flowchart to rgba8 in dark and light palettes" {
+test "lays out mermaid flowchart into vector scene with text labels" {
     let chart = "flowchart LR\n  A[Markdown] --> B[SVG]\n  B --> C[GPU]"
-    let dark_res = rasterize_mermaid(chart, true, 640u64)
-    assert dark_res is .Ok(img) && img.width > 0u64 && img.height > 0u64 && img.pixels.len() == img.width * img.height * 4u64
+    match layout_mermaid_block(chart, true, 760.0) {
+        .Ready { scene } => {
+            assert scene.width > 50.0 && scene.height > 30.0
+            assert !scene.fills.is_empty()
+            assert !scene.strokes.is_empty()
+            assert scene.labels.len() >= 3u64
+            let saw_md = false
+            let saw_gpu = false
+            for lbl in scene.labels {
+                if lbl.text == "Markdown" { saw_md = true }
+                if lbl.text == "GPU" { saw_gpu = true }
+            }
+            assert saw_md && saw_gpu
+        }
+        .Failed { .. } => assert false
+    }
 
-    let light_res = rasterize_mermaid(chart, false, 640u64)
-    assert light_res is .Ok(img) && img.width > 0u64 && img.height > 0u64
+    let light_res = layout_mermaid_block(chart, false, 760.0)
+    assert light_res is .Ready { .. }
 
     let svg_out = mermaid_to_svg(chart, true)
     assert svg_out is .Ok(s) && s.contains("<svg")
 }
 
 test "handles malformed mermaid gracefully without trapping" {
-    let bad = rasterize_mermaid("not_a_real_diagram ??? {{{", true, 400u64)
-    assert bad is .Err(_)
+    let bad = layout_mermaid_block("not_a_real_diagram ??? {{{", true, 400.0)
+    assert bad is .Failed { .. }
 }
 
 test "lays out latex math with fraction rule and symbols" {
@@ -107,7 +121,14 @@ test "renders terminal ansi and standalone html with inline mermaid svg" {
     assert html.contains("<svg")
 }
 
-test "resolves relative markdown links and blocks remote urls" {
+test "resolves relative markdown links, bare filename parent, and blocks remote urls" {
+    assert parent_dir_or_dot("DEMO.md") == "."
+    assert parent_dir_or_dot("./DEMO.md") == "."
+    assert parent_dir_or_dot("/repo/docs/guide.md") == "/repo/docs"
+
+    let bare_rel = resolve_markdown_link("DEMO.md", "./README.md")
+    assert bare_rel is .Some(p) && p == "README.md"
+
     let rel = resolve_markdown_link("/repo/docs/guide.md", "./arch.md#overview")
     assert rel is .Some(p) && p == "/repo/docs/arch.md"
     assert resolve_markdown_link("/repo/docs/guide.md", "https://example.com/a.md") is .None
@@ -164,31 +185,65 @@ test "parses cli flags cleanly" {
     assert parse_cli_args(bad) is .Err(_)
 }
 
-test "gui state updates and draws full demo frame headlessly" {
-    provide { std.sys.MemFs } {
+test "gui state updates, outline scroll jumps to heading, and deferred file scan populates" {
+    provide { std.sys.Host } {
+        let demo_src = std.sys.Fs.read_text("DEMO.md")?
+        let initial_files = Vec.new<DocFile>()
+        initial_files.push(DocFile { path: "DEMO.md", rel: "DEMO.md", name: "DEMO.md" })
         let state = ViewerState.from_source(
-            "Demo",
-            "",
-            demo_markdown(),
-            ViewerOptions { dark: true, watch_enabled: false },
+            "DEMO.md",
+            "DEMO.md",
+            move demo_src,
+            ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: true },
             .None,
-            Vec.new<DocFile>(),
+            move initial_files,
         )
-        let scene = ui.Scene.open<GuiMsg>(4096u64, 1120.0, 780.0)
-        scene.draft.begin()
-        draw_viewer(state, mut scene.draft)
+        assert state.doc.headings.len() >= 4u64
+        assert state.mermaid_assets.len() == 1u64
 
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let sc = ui.Scene.open<GuiMsg>(512u64, 1120.0, 780.0)
+        sc.prefer(.Instant)
+
+        // Deferred scan populates sibling markdown files after first paint.
         let cmds = ui.Cmds.new<GuiMsg>()
+        handle_gui_msg(mut state, .DiscoverFiles, mut cmds)
+        assert !state.files_pending
+        assert state.files.len() >= 2u64
+
+        // First full layout pass with OutlineText (works identically on macOS and headless Linux CI).
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+
+        let scroll_id = ui.key("root").child("workspace").child("doc_scroll")
+        assert sc.scroll_of(scroll_id) == 0.0
+
+        // Click "LaTeX Equations" (heading index 2) in the Outline and verify real scroll movement.
+        let target_block = state.doc.headings[2u64].block_index
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: target_block }, mut cmds)
+        assert apply_pending_scroll(mut state, mut sc)
+        assert sc.scroll_of(scroll_id) > 100.0
+        sc.invalidate()
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+
+        // Click the last heading ("Shortcuts, Links & Tables") and verify it scrolls further down.
+        let last_h = state.doc.headings[state.doc.headings.len() - 1u64].block_index
+        let before_last = sc.scroll_of(scroll_id)
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: last_h }, mut cmds)
+        assert apply_pending_scroll(mut state, mut sc)
+        assert sc.scroll_of(scroll_id) > before_last
+        sc.invalidate()
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+
+        // Toggle Light theme and jump back to top heading.
         handle_gui_msg(mut state, .ToggleTheme, mut cmds)
         assert !state.dark
-        assert state.media_dirty
+        let top_h = state.doc.headings[0u64].block_index
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: top_h }, mut cmds)
+        let _ = apply_pending_scroll(mut state, mut sc)
+        sc.invalidate()
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
 
-        handle_gui_msg(mut state, .ToggleSidebar, mut cmds)
         handle_gui_msg(mut state, .Quit, mut cmds)
         assert !cmds.is_empty()
-
-        // Draw again in Light mode to exercise both palettes.
-        scene.draft.begin()
-        draw_viewer(state, mut scene.draft)
     }
 }

@@ -12,47 +12,30 @@ pub enum MediaAsset {
     Pending
 }
 
+pub enum MermaidAsset {
+    Ready { scene: mermaid.Scene }
+    Failed { message: str }
+}
+
 pub enum MathAsset {
     Ready { boxed: math.tex.MathBox }
     Failed { message: str }
 }
 
-/// Render a Mermaid diagram into a tightly packed straight RGBA8 pixel surface via `mermaid` + `svg`.
-pub fn rasterize_mermaid(source: str, dark: bool, max_width: u64) -> Result<RasterImage, str> {
-    let style = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
-    let bg = if dark {
-        svg.Rgba8 { r: 22u8, g: 27u8, b: 34u8, a: 255u8 }
-    } else {
-        svg.Rgba8 { r: 248u8, g: 250u8, b: 252u8, a: 255u8 }
-    }
-    let svg_doc = try {
-        mermaid.render_svg(source, style)?
+/// Lay out a Mermaid diagram into an engine-neutral `mermaid.Scene` for native GPU vector & text rendering.
+pub fn layout_mermaid_block(source: str, dark: bool, max_width: f32) -> MermaidAsset {
+    let base_style = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
+    let style = mermaid.Style { max_width, ..base_style }
+    try {
+        let diag = mermaid.parse(source)?
+        let scene = mermaid.layout(diag, style)?
+        .Ready { scene: move scene }
     } catch {
-        e => return .Err("mermaid parse/layout error (line ${e.line()}, col ${e.col()})")
+        e => .Failed { message: "Mermaid diagram error (line ${e.line()}, col ${e.col()})" }
     }
-    let svg_bytes: [u8] = svg_doc
-    let vp = try {
-        svg.probe_svg_viewport(svg_bytes, 0u64, 0u64)?
-    } catch {
-        e => return .Err("svg viewport error: ${svg.error_message(e)}")
-    }
-    // Render at 2x for crisp HiDPI display, capped safely.
-    let target_w = vp.width * 2u64
-    let cap_w = if max_width > 0u64 { max_width * 2u64 } else { 1600u64 }
-    let final_w = if target_w > cap_w { cap_w } else if target_w == 0u64 { 640u64 } else { target_w }
-    let surface = try {
-        svg.render_with_background(svg_bytes, final_w, 0u64, bg)?
-    } catch {
-        e => return .Err("svg raster error: ${svg.error_message(e)}")
-    }
-    .Ok(RasterImage {
-        width: surface.width
-        height: surface.height
-        pixels: move surface.pixels
-    })
 }
 
-/// Render a Mermaid diagram directly to standalone SVG markup.
+/// Render a Mermaid diagram directly to standalone SVG markup (used by `--mermaid` and `--html`).
 pub fn mermaid_to_svg(source: str, dark: bool) -> Result<str, str> {
     let style = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
     try {
