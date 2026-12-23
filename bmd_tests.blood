@@ -1,0 +1,194 @@
+namespace bmd
+
+test "parses gfm headings, tasks, tables, code, mermaid, and latex" {
+    let doc = parse_document(demo_markdown())
+    assert doc.headings.len() >= 4u64
+    assert doc.headings[0u64].level == 1u64
+    assert doc.mermaid_count == 1u64
+    assert doc.math_count == 2u64
+    assert doc.code_count == 2u64
+
+    let saw_table = false
+    let saw_checked = false
+    let saw_unchecked = false
+    let saw_quote = false
+    for blk in doc.blocks {
+        match blk {
+            .Table { headers, rows } => {
+                saw_table = true
+                assert headers.len() == 4u64
+                assert rows.len() == 4u64
+            }
+            .ListItem { task, .. } => {
+                if task == md.TaskState.Checked { saw_checked = true }
+                if task == md.TaskState.Unchecked { saw_unchecked = true }
+            }
+            .Paragraph { quote_depth, .. } => {
+                if quote_depth > 0u64 { saw_quote = true }
+            }
+            _ => ()
+        }
+    }
+    assert saw_table
+    assert saw_checked
+    assert saw_unchecked
+    assert saw_quote
+}
+
+test "extracts display math from $$ blocks" {
+    let ok = extract_display_math("$$\nx^2 + y^2 = z^2\n$$")
+    assert ok is .Some(s) && s == "x^2 + y^2 = z^2"
+    assert extract_display_math("plain text") is .None
+    assert extract_display_math("$$$$") is .None
+}
+
+test "rasterizes mermaid flowchart to rgba8 in dark and light palettes" {
+    let chart = "flowchart LR\n  A[Markdown] --> B[SVG]\n  B --> C[GPU]"
+    let dark_res = rasterize_mermaid(chart, true, 640u64)
+    assert dark_res is .Ok(img) && img.width > 0u64 && img.height > 0u64 && img.pixels.len() == img.width * img.height * 4u64
+
+    let light_res = rasterize_mermaid(chart, false, 640u64)
+    assert light_res is .Ok(img) && img.width > 0u64 && img.height > 0u64
+
+    let svg_out = mermaid_to_svg(chart, true)
+    assert svg_out is .Ok(s) && s.contains("<svg")
+}
+
+test "handles malformed mermaid gracefully without trapping" {
+    let bad = rasterize_mermaid("not_a_real_diagram ??? {{{", true, 400u64)
+    assert bad is .Err(_)
+}
+
+test "lays out latex math with fraction rule and symbols" {
+    let res = layout_math_block("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", 20.0)
+    match res {
+        .Ready { boxed } => {
+            assert boxed.width > 10.0
+            assert boxed.height > 5.0
+            assert boxed.items.len() > 5u64
+            let saw_rule = false
+            for item in boxed.items {
+                if item is .Rule { .. } { saw_rule = true }
+            }
+            assert saw_rule
+        }
+        .Failed { .. } => assert false
+    }
+}
+
+test "syntax highlights blood code blocks into distinct tones" {
+    let doc = parse_document("```blood\n// comment\npub fn add(a: u64) -> u64 { a + 1u64 }\n```\n")
+    assert doc.code_count == 1u64
+    let saw_kw = false
+    let saw_comment = false
+    for blk in doc.blocks {
+        if blk is .Code { lang, lines, .. } {
+            assert lang == "blood"
+            for line in lines {
+                for sp in line.spans {
+                    if sp.tone == syntax.Tone.Keyword { saw_kw = true }
+                    if sp.tone == syntax.Tone.Comment { saw_comment = true }
+                }
+            }
+        }
+    }
+    assert saw_kw
+    assert saw_comment
+}
+
+test "renders terminal ansi and standalone html with inline mermaid svg" {
+    let src = "# Hello\n\n```mermaid\nflowchart LR\n  A --> B\n```\n"
+    let ansi = render_terminal(src, 80u64)
+    assert ansi.contains("Hello")
+
+    let html = render_html_standalone("Test Doc", src, true)
+    assert html.contains("<!doctype html>")
+    assert html.contains("<title>Test Doc</title>")
+    assert html.contains("<svg")
+}
+
+test "resolves relative markdown links and blocks remote urls" {
+    let rel = resolve_markdown_link("/repo/docs/guide.md", "./arch.md#overview")
+    assert rel is .Some(p) && p == "/repo/docs/arch.md"
+    assert resolve_markdown_link("/repo/docs/guide.md", "https://example.com/a.md") is .None
+    assert resolve_markdown_link("/repo/docs/guide.md", "#local-heading") is .None
+    assert resolve_markdown_link("/repo/docs/guide.md", "./diagram.png") is .None
+
+    provide { std.sys.MemFs } {
+        let remote = load_local_image(".", "https://evil.example/pixel.png", true)
+        assert remote is .Err(_)
+    }
+}
+
+test "discovers and fuzzy filters markdown files in temp directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmd_test_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.write_text(tmp.join("README.md"), "# Root\n")?
+        std.sys.Fs.make_dir_all(tmp.join("docs"))?
+        std.sys.write_text(tmp.join("docs/architecture.md"), "# Arch\n")?
+        std.sys.write_text(tmp.join("docs/notes.txt"), "not markdown\n")?
+
+        let files = discover_markdown_files(tmp.path())
+        assert files.len() == 2u64
+
+        let matched = filter_file_indices(files.view_of(), "arch")
+        assert matched.len() == 1u64
+        assert files[matched[0u64]].name == "architecture.md"
+    }
+}
+
+test "parses cli flags cleanly" {
+    let a1 = ["-t", "--width", "100", "README.md"]
+    match parse_cli_args(a1) {
+        .Ok(c) => {
+            assert c.mode == OutputMode.Terminal
+            assert c.width == 100u64
+            assert c.target == "README.md"
+        }
+        .Err(_) => assert false
+    }
+
+    let a2 = ["--html", "--light", "--no-watch", "spec.md"]
+    match parse_cli_args(a2) {
+        .Ok(c) => {
+            assert c.mode == OutputMode.Html
+            assert !c.dark
+            assert !c.watch
+            assert c.target == "spec.md"
+        }
+        .Err(_) => assert false
+    }
+
+    let bad = ["--bogus-flag"]
+    assert parse_cli_args(bad) is .Err(_)
+}
+
+test "gui state updates and draws full demo frame headlessly" {
+    provide { std.sys.MemFs } {
+        let state = ViewerState.from_source(
+            "Demo",
+            "",
+            demo_markdown(),
+            ViewerOptions { dark: true, watch_enabled: false },
+            .None,
+            Vec.new<DocFile>(),
+        )
+        let scene = ui.Scene.open<GuiMsg>(4096u64, 1120.0, 780.0)
+        scene.draft.begin()
+        draw_viewer(state, mut scene.draft)
+
+        let cmds = ui.Cmds.new<GuiMsg>()
+        handle_gui_msg(mut state, .ToggleTheme, mut cmds)
+        assert !state.dark
+        assert state.media_dirty
+
+        handle_gui_msg(mut state, .ToggleSidebar, mut cmds)
+        handle_gui_msg(mut state, .Quit, mut cmds)
+        assert !cmds.is_empty()
+
+        // Draw again in Light mode to exercise both palettes.
+        scene.draft.begin()
+        draw_viewer(state, mut scene.draft)
+    }
+}

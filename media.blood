@@ -1,0 +1,129 @@
+namespace bmd
+
+pub struct RasterImage {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+pub enum MediaAsset {
+    Ready { width: u64, height: u64, image_id: ui.ImageId }
+    Failed { message: str }
+    Pending
+}
+
+pub enum MathAsset {
+    Ready { boxed: math.tex.MathBox }
+    Failed { message: str }
+}
+
+/// Render a Mermaid diagram into a tightly packed straight RGBA8 pixel surface via `mermaid` + `svg`.
+pub fn rasterize_mermaid(source: str, dark: bool, max_width: u64) -> Result<RasterImage, str> {
+    let style = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
+    let bg = if dark {
+        svg.Rgba8 { r: 22u8, g: 27u8, b: 34u8, a: 255u8 }
+    } else {
+        svg.Rgba8 { r: 248u8, g: 250u8, b: 252u8, a: 255u8 }
+    }
+    let svg_doc = try {
+        mermaid.render_svg(source, style)?
+    } catch {
+        e => return .Err("mermaid parse/layout error (line ${e.line()}, col ${e.col()})")
+    }
+    let svg_bytes: [u8] = svg_doc
+    let vp = try {
+        svg.probe_svg_viewport(svg_bytes, 0u64, 0u64)?
+    } catch {
+        e => return .Err("svg viewport error: ${svg.error_message(e)}")
+    }
+    // Render at 2x for crisp HiDPI display, capped safely.
+    let target_w = vp.width * 2u64
+    let cap_w = if max_width > 0u64 { max_width * 2u64 } else { 1600u64 }
+    let final_w = if target_w > cap_w { cap_w } else if target_w == 0u64 { 640u64 } else { target_w }
+    let surface = try {
+        svg.render_with_background(svg_bytes, final_w, 0u64, bg)?
+    } catch {
+        e => return .Err("svg raster error: ${svg.error_message(e)}")
+    }
+    .Ok(RasterImage {
+        width: surface.width
+        height: surface.height
+        pixels: move surface.pixels
+    })
+}
+
+/// Render a Mermaid diagram directly to standalone SVG markup.
+pub fn mermaid_to_svg(source: str, dark: bool) -> Result<str, str> {
+    let style = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
+    try {
+        .Ok(mermaid.render_svg(source, style)?)
+    } catch {
+        e => .Err("mermaid error at line ${e.line()}, col ${e.col()}")
+    }
+}
+
+/// Lay out a LaTeX math expression into a `math.tex.MathBox` using deterministic `FallbackMetrics`.
+pub fn layout_math_block(source: str, font_size: f32) -> MathAsset {
+    let opts = math.tex.LayoutOptions.display(font_size)
+    try {
+        let boxed = math.tex.typeset(source, opts)?
+        .Ready { boxed: move boxed }
+    } catch {
+        math.tex.Error.Parse { .. } => .Failed { message: "LaTeX parse error" }
+        math.tex.Error.Layout { .. } => .Failed { message: "LaTeX layout error" }
+    }
+}
+
+fn is_remote_url(dest: str) -> bool {
+    dest.starts_with("http://") || dest.starts_with("https://") || dest.starts_with("data:")
+}
+
+fn ends_with_ci_svg(path: str) -> bool {
+    path.ends_with(".svg") || path.ends_with(".SVG")
+}
+
+/// Decode a local SVG, PNG, JPEG, WebP, or GIF image relative to `base_dir` (offline only).
+pub fn load_local_image(base_dir: str, dest: str, dark: bool) -> Result<RasterImage, str> needs { std.sys.Fs } {
+    if is_remote_url(dest) {
+        return .Err("remote images blocked by offline capability policy (no .Net)")
+    }
+    let full = if dest.starts_with("/") {
+        dest.clone()
+    } else if base_dir.is_empty() {
+        dest.clone()
+    } else {
+        std.path.join(base_dir, dest)
+    }
+    let raw = try {
+        std.sys.Fs.read(full)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("cannot read image: $dest")
+    }
+    if ends_with_ci_svg(full) {
+        let bg = if dark {
+            svg.Rgba8 { r: 22u8, g: 27u8, b: 34u8, a: 255u8 }
+        } else {
+            svg.Rgba8 { r: 248u8, g: 250u8, b: 252u8, a: 255u8 }
+        }
+        let surface = try {
+            svg.render_with_background(raw.view_of(), 0u64, 0u64, bg)?
+        } catch {
+            e => return .Err("svg decode failed: ${svg.error_message(e)}")
+        }
+        return .Ok(RasterImage {
+            width: surface.width
+            height: surface.height
+            pixels: move surface.pixels
+        })
+    }
+    let decoded = try {
+        image.decode(raw.view_of(), image.Caps.default())?
+    } catch {
+        _ => return .Err("unsupported or corrupt image: $dest")
+    }
+    .Ok(RasterImage {
+        width: decoded.w.to_u64()
+        height: decoded.h.to_u64()
+        pixels: move decoded.pixels
+    })
+}

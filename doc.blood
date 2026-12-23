@@ -1,0 +1,594 @@
+namespace bmd
+
+@derive(Copy, Eq)
+pub enum InlineStyle {
+    Plain
+    Bold
+    Italic
+    BoldItalic
+    Code
+    Strike
+    Link
+}
+
+pub struct InlineRun {
+    pub text: str
+    pub style: InlineStyle
+    pub href: str
+}
+
+pub struct StyledSpan {
+    pub text: str
+    pub tone: syntax.Tone
+}
+
+pub struct CodeLine {
+    pub spans: Vec<StyledSpan>
+}
+
+pub struct TableCell {
+    pub text: str
+    pub align: md.Align
+}
+
+pub struct TableRow {
+    pub cells: Vec<TableCell>
+}
+
+pub struct HeadingEntry {
+    pub level: u64
+    pub title: str
+    pub block_index: u64
+}
+
+pub enum DocBlock {
+    Heading { level: u64, text: str, runs: Vec<InlineRun> }
+    Paragraph { text: str, runs: Vec<InlineRun>, links: Vec<str>, quote_depth: u64 }
+    ListItem {
+        depth: u64
+        ordered: bool
+        ordinal: u64
+        task: md.TaskState
+        text: str
+        runs: Vec<InlineRun>
+        links: Vec<str>
+    }
+    Code { lang: str, raw: str, lines: Vec<CodeLine> }
+    Mermaid { index: u64, source: str }
+    Math { source: str }
+    Image { index: u64, alt: str, dest: str }
+    Table { headers: Vec<TableCell>, rows: Vec<TableRow> }
+    Rule
+}
+
+pub struct Document {
+    pub blocks: Vec<DocBlock>
+    pub headings: Vec<HeadingEntry>
+    pub mermaid_count: u64
+    pub math_count: u64
+    pub image_count: u64
+    pub code_count: u64
+}
+
+fn trim_ascii_str(s: str) -> str {
+    let b: [u8] = s
+    let lo: u64 = 0u64
+    let hi: u64 = b.len()
+    while lo < hi && is_ascii_ws(b[lo]) {
+        lo = lo + 1u64
+    }
+    while hi > lo && is_ascii_ws(b[hi - 1u64]) {
+        hi = hi - 1u64
+    }
+    s[lo..hi].clone()
+}
+
+fn is_ascii_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+fn first_word_lower(s: str) -> str {
+    let trimmed = trim_ascii_str(s)
+    let b: [u8] = trimmed
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if is_ascii_ws(c) || c == 123u8 || c == 44u8 {
+            break
+        }
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn is_mermaid_lang(lang: str) -> bool {
+    lang == "mermaid" || lang == "mmd"
+}
+
+fn is_math_lang(lang: str) -> bool {
+    lang == "math" || lang == "latex" || lang == "tex"
+}
+
+/// Returns the inner LaTeX source if `text` is a display math block (`$$...$$`).
+pub fn extract_display_math(text: str) -> Option<str> {
+    let t = trim_ascii_str(text)
+    if t.len() >= 5u64 && t.starts_with("$$") && t.ends_with("$$") {
+        let inner = trim_ascii_str(t[2u64..(t.len() - 2u64)])
+        if !inner.is_empty() {
+            return .Some(move inner)
+        }
+    }
+    .None
+}
+
+fn lex_code_block(lang: str, raw: str) -> Vec<CodeLine> {
+    let result = Vec.new<CodeLine>()
+    let lexer = syntax.start(lang)
+    let lines = raw.lines()
+    let spans_buf = Vec.new<syntax.Span>()
+    for line in lines {
+        syntax.lex_line(mut lexer, line, mut spans_buf)
+        let styled = Vec.new<StyledSpan>()
+        if spans_buf.is_empty() {
+            styled.push(StyledSpan { text: line.clone(), tone: .Plain })
+        } else {
+            for sp in spans_buf {
+                if sp.start < sp.end && sp.end <= line.len() {
+                    let piece = line[sp.start..sp.end].clone()
+                    styled.push(StyledSpan { text: move piece, tone: sp.tone })
+                }
+            }
+        }
+        result.push(CodeLine { spans: move styled })
+    }
+    result
+}
+
+struct InlineCollector {
+    runs: Vec<InlineRun>
+    plain: std.bytes.Bytes
+    links: Vec<str>
+    bold: u64
+    italic: u64
+    strike: u64
+    link_href: str
+    in_link: bool
+    image_count: u64
+    sole_image_dest: str
+    sole_image_alt: std.bytes.Bytes
+    in_image: bool
+    non_image_text: bool
+}
+
+fn InlineCollector.new() -> InlineCollector {
+    InlineCollector {
+        runs: Vec.new<InlineRun>()
+        plain: std.bytes.Bytes.new()
+        links: Vec.new<str>()
+        bold: 0u64
+        italic: 0u64
+        strike: 0u64
+        link_href: ""
+        in_link: false
+        image_count: 0u64
+        sole_image_dest: ""
+        sole_image_alt: std.bytes.Bytes.new()
+        in_image: false
+        non_image_text: false
+    }
+}
+
+fn InlineCollector.current_style(c: InlineCollector) -> InlineStyle {
+    if c.in_link { return .Link }
+    if c.strike > 0u64 { return .Strike }
+    if c.bold > 0u64 && c.italic > 0u64 { return .BoldItalic }
+    if c.bold > 0u64 { return .Bold }
+    if c.italic > 0u64 { return .Italic }
+    .Plain
+}
+
+fn InlineCollector.push_run(mut c: InlineCollector, text: str, style: InlineStyle, href: str) {
+    if text.is_empty() { return }
+    let n = c.runs.len()
+    if n > 0u64 {
+        let last = c.runs[n - 1u64]
+        if last.style == style && last.href == href {
+            c.runs[n - 1u64].text.push(text)
+            return
+        }
+    }
+    c.runs.push(InlineRun { text: text.clone(), style, href: href.clone() })
+}
+
+fn InlineCollector.on_event(mut c: InlineCollector, ev: md.Inline) {
+    match ev {
+        .Text { text } => {
+            let s = std.text.from_utf8_lossy(text)
+            if c.in_image {
+                c.sole_image_alt.push_str(s)
+            } else {
+                if !trim_ascii_str(s).is_empty() {
+                    c.non_image_text = true
+                }
+                c.plain.push_str(s)
+                let st = c.current_style()
+                let href = if c.in_link { c.link_href.clone() } else { "" }
+                c.push_run(s, st, href)
+            }
+        }
+        .Code { text } => {
+            let s = std.text.from_utf8_lossy(text)
+            if c.in_image {
+                c.sole_image_alt.push_str(s)
+            } else {
+                c.non_image_text = true
+                c.plain.push_str("`")
+                c.plain.push_str(s)
+                c.plain.push_str("`")
+                c.push_run(s, .Code, "")
+            }
+        }
+        .Html { text } => {
+            let s = std.text.from_utf8_lossy(text)
+            if !c.in_image && !trim_ascii_str(s).is_empty() {
+                c.non_image_text = true
+                c.plain.push_str(s)
+                c.push_run(s, .Plain, "")
+            }
+        }
+        .Autolink { text, .. } => {
+            let s = std.text.from_utf8_lossy(text)
+            c.non_image_text = true
+            c.plain.push_str(s)
+            c.push_run(s, .Link, s)
+        }
+        .Open { tag } => {
+            match tag {
+                .Strong => c.bold = c.bold + 1u64
+                .Em => c.italic = c.italic + 1u64
+                .Del => c.strike = c.strike + 1u64
+            }
+        }
+        .Close { tag } => {
+            match tag {
+                .Strong => if c.bold > 0u64 { c.bold = c.bold - 1u64 }
+                .Em => if c.italic > 0u64 { c.italic = c.italic - 1u64 }
+                .Del => if c.strike > 0u64 { c.strike = c.strike - 1u64 }
+            }
+        }
+        .Link { dest, .. } => {
+            let d = std.text.from_utf8_lossy(dest)
+            c.in_link = true
+            c.link_href = d.clone()
+            if !d.is_empty() && !c.links.contains(d) {
+                c.links.push(move d)
+            }
+        }
+        .EndLink => {
+            c.in_link = false
+            c.link_href = ""
+        }
+        .Image { dest, .. } => {
+            let d = std.text.from_utf8_lossy(dest)
+            c.in_image = true
+            c.image_count = c.image_count + 1u64
+            if c.image_count == 1u64 {
+                c.sole_image_dest = move d
+            }
+        }
+        .EndImage => {
+            c.in_image = false
+        }
+        .Break { kind } => {
+            if !c.in_image {
+                let s = match kind {
+                    .Soft => " "
+                    .Hard => "\n"
+                }
+                c.plain.push_str(s)
+                let st = c.current_style()
+                c.push_run(s, st, "")
+            }
+        }
+    }
+}
+
+fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn parse_cell_plain(mut inlines: md.Inlines, raw_cell: [u8]) -> str {
+    let col = InlineCollector.new()
+    inlines.parse_cell(raw_cell) { ev => col.on_event(ev) }
+    trim_ascii_str(bytes_to_str_lossy(col.plain))
+}
+
+/// Parse a Markdown document into renderable blocks, pre-lexed code, Mermaid/LaTeX nodes, and TOC.
+pub fn parse_document(src: str) -> Document {
+    let blocks = Vec.new<DocBlock>()
+    let headings = Vec.new<HeadingEntry>()
+    let mermaid_count: u64 = 0u64
+    let math_count: u64 = 0u64
+    let image_count: u64 = 0u64
+    let code_count: u64 = 0u64
+    let quote_depth: u64 = 0u64
+    let list_depth: u64 = 0u64
+    let in_list_item = false
+    let cur_ordered = false
+    let cur_ordinal: u64 = 0u64
+    let cur_task = md.TaskState.None
+    let item_has_para = false
+
+    md.parse_events(src, md.Flavor.Document) { batch, mut inlines =>
+        for ev in batch.events {
+            match ev {
+                .Quote { count } => {
+                    quote_depth = quote_depth + count
+                }
+                .EndQuote { count } => {
+                    quote_depth = if quote_depth > count { quote_depth - count } else { 0u64 }
+                }
+                .Item { kind, position, task } => {
+                    if position is .First { .. } {
+                        list_depth = list_depth + 1u64
+                    }
+                    in_list_item = true
+                    item_has_para = false
+                    cur_task = task
+                    match kind {
+                        .Bullet => {
+                            cur_ordered = false
+                            cur_ordinal = 0u64
+                        }
+                        .Ordered { start } => {
+                            cur_ordered = true
+                            cur_ordinal = start
+                        }
+                    }
+                }
+                .EndItem => {
+                    in_list_item = false
+                    item_has_para = false
+                }
+                .EndList { count, .. } => {
+                    list_depth = if list_depth > count { list_depth - count } else { 0u64 }
+                    in_list_item = false
+                    item_has_para = false
+                }
+                .Heading { level, text } => {
+                    let slice = text.slice(batch.text)
+                    let col = InlineCollector.new()
+                    inlines.parse(slice) { iev => col.on_event(iev) }
+                    let plain = trim_ascii_str(bytes_to_str_lossy(col.plain))
+                    let block_idx = blocks.len()
+                    headings.push(HeadingEntry {
+                        level
+                        title: plain.clone()
+                        block_index: block_idx
+                    })
+                    blocks.push(DocBlock.Heading {
+                        level
+                        text: move plain
+                        runs: move col.runs
+                    })
+                }
+                .Para { text, .. } => {
+                    let slice = text.slice(batch.text)
+                    let raw_text = std.text.from_utf8_lossy(slice)
+                    if extract_display_math(raw_text) is .Some(math_src) {
+                        math_count = math_count + 1u64
+                        blocks.push(DocBlock.Math { source: move math_src })
+                    } else {
+                        let col = InlineCollector.new()
+                        inlines.parse(slice) { iev => col.on_event(iev) }
+                        if col.image_count == 1u64 && !col.non_image_text && !col.sole_image_dest.is_empty() {
+                            let idx = image_count
+                            image_count = image_count + 1u64
+                            let alt = trim_ascii_str(bytes_to_str_lossy(col.sole_image_alt))
+                            blocks.push(DocBlock.Image {
+                                index: idx
+                                alt: move alt
+                                dest: move col.sole_image_dest
+                            })
+                        } else {
+                            let plain = trim_ascii_str(bytes_to_str_lossy(col.plain))
+                            if in_list_item && !item_has_para {
+                                item_has_para = true
+                                blocks.push(DocBlock.ListItem {
+                                    depth: if list_depth > 0u64 { list_depth - 1u64 } else { 0u64 }
+                                    ordered: cur_ordered
+                                    ordinal: cur_ordinal
+                                    task: cur_task
+                                    text: move plain
+                                    runs: move col.runs
+                                    links: move col.links
+                                })
+                            } else {
+                                blocks.push(DocBlock.Paragraph {
+                                    text: move plain
+                                    runs: move col.runs
+                                    links: move col.links
+                                    quote_depth
+                                })
+                            }
+                        }
+                    }
+                }
+                .Rule => {
+                    blocks.push(DocBlock.Rule)
+                }
+                .Code { info, text } => {
+                    let info_str = std.text.from_utf8_lossy(info.slice(batch.text))
+                    let lang = first_word_lower(info_str)
+                    let body = std.text.from_utf8_lossy(text.slice(batch.text))
+                    if is_mermaid_lang(lang) {
+                        let idx = mermaid_count
+                        mermaid_count = mermaid_count + 1u64
+                        blocks.push(DocBlock.Mermaid { index: idx, source: move body })
+                    } else if is_math_lang(lang) {
+                        math_count = math_count + 1u64
+                        blocks.push(DocBlock.Math { source: trim_ascii_str(body) })
+                    } else {
+                        code_count = code_count + 1u64
+                        let lines = lex_code_block(lang, body)
+                        blocks.push(DocBlock.Code {
+                            lang: move lang
+                            raw: move body
+                            lines: move lines
+                        })
+                    }
+                }
+                .Raw { text } => {
+                    let raw_text = trim_ascii_str(std.text.from_utf8_lossy(text.slice(batch.text)))
+                    if !raw_text.is_empty() {
+                        if extract_display_math(raw_text) is .Some(math_src) {
+                            math_count = math_count + 1u64
+                            blocks.push(DocBlock.Math { source: move math_src })
+                        }
+                    }
+                }
+                .Table { text, layout } => {
+                    let table_bytes = text.slice(batch.text)
+                    let headers = Vec.new<TableCell>()
+                    let col_count = if layout.end >= layout.start { layout.end - layout.start } else { 0u64 }
+                    for ci in layout.start..layout.end {
+                        let tc = batch.columns[ci]
+                        let cell_txt = parse_cell_plain(mut inlines, tc.cell.slice(table_bytes))
+                        headers.push(TableCell { text: move cell_txt, align: tc.align })
+                    }
+                    let rows = Vec.new<TableRow>()
+                    if layout.body <= table_bytes.len() {
+                        let body_slice = table_bytes[layout.body..table_bytes.len()]
+                        let body_str = std.text.from_utf8_lossy(body_slice)
+                        let row_spans = Vec.new<md.Span>()
+                        for line in body_str.lines() {
+                            let trimmed = trim_ascii_str(line)
+                            if trimmed.is_empty() { continue }
+                            let lb: [u8] = line
+                            md.split_table_row(lb, mut row_spans)
+                            let cells = Vec.new<TableCell>()
+                            for j in 0u64..col_count {
+                                let align = if j < headers.len() { headers[j].align } else { md.Align.None }
+                                let cell_txt = if j < row_spans.len() {
+                                    parse_cell_plain(mut inlines, row_spans[j].slice(lb))
+                                } else {
+                                    ""
+                                }
+                                cells.push(TableCell { text: move cell_txt, align })
+                            }
+                            rows.push(TableRow { cells: move cells })
+                        }
+                    }
+                    blocks.push(DocBlock.Table { headers: move headers, rows: move rows })
+                }
+            }
+        }
+    }
+
+    Document {
+        blocks: move blocks
+        headings: move headings
+        mermaid_count
+        math_count
+        image_count
+        code_count
+    }
+}
+
+/// Render Markdown to ANSI-styled terminal text using `pkg/md`.
+pub fn render_terminal(src: str, width: u64) -> str {
+    let cols = if width == 0u64 { 88u64 } else { width }
+    md.to_ansi(src, cols)
+}
+
+fn push_html_escaped(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 38u8 {
+            out.push_str("&amp;")
+        } else if c == 60u8 {
+            out.push_str("&lt;")
+        } else if c == 62u8 {
+            out.push_str("&gt;")
+        } else if c == 34u8 {
+            out.push_str("&quot;")
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+/// Render Markdown to a standalone HTML5 document with inlined Mermaid SVGs.
+pub fn render_html_standalone(title: str, src: str, dark: bool) -> str {
+    let body_html = md.to_html(src)
+    let doc = parse_document(src)
+    let out = std.bytes.Bytes.with_capacity(body_html.len() + 2048u64)
+    let bg = if dark { "#0d1117" } else { "#ffffff" }
+    let fg = if dark { "#e6edf3" } else { "#1f2328" }
+    let muted = if dark { "#8b949e" } else { "#656d76" }
+    let card = if dark { "#161b22" } else { "#f6f8fa" }
+    let border = if dark { "#30363d" } else { "#d0d7de" }
+    let accent = if dark { "#58a6ff" } else { "#0969da" }
+
+    out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>")
+    push_html_escaped(mut out, title)
+    out.push_str("</title>\n<style>\n:root{color-scheme:")
+    out.push_str(if dark { "dark" } else { "light" })
+    out.push_str(";}\nbody{margin:0;padding:2.5rem 1.5rem;background:")
+    out.push_str(bg)
+    out.push_str(";color:")
+    out.push_str(fg)
+    out.push_str(";font:16px/1.65 -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}\nmain{max-width:860px;margin:0 auto;}\nh1,h2{border-bottom:1px solid ")
+    out.push_str(border)
+    out.push_str(";padding-bottom:.3em;}\na{color:")
+    out.push_str(accent)
+    out.push_str(";}\ncode,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}\npre{background:")
+    out.push_str(card)
+    out.push_str(";border:1px solid ")
+    out.push_str(border)
+    out.push_str(";border-radius:8px;padding:1rem;overflow-x:auto;}\nblockquote{margin:1rem 0;padding:.25rem 1rem;border-left:4px solid ")
+    out.push_str(accent)
+    out.push_str(";color:")
+    out.push_str(muted)
+    out.push_str(";}\ntable{border-collapse:collapse;width:100%;margin:1rem 0;}th,td{border:1px solid ")
+    out.push_str(border)
+    out.push_str(";padding:.5rem .75rem;text-align:left;}th{background:")
+    out.push_str(card)
+    out.push_str(";}\n.bmd-diagram{background:")
+    out.push_str(card)
+    out.push_str(";border:1px solid ")
+    out.push_str(border)
+    out.push_str(";border-radius:10px;padding:1rem;margin:1.25rem 0;text-align:center;overflow-x:auto;}\n</style>\n</head>\n<body>\n<main>\n")
+    out.push_str(body_html)
+
+    if doc.mermaid_count > 0u64 {
+        let style = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
+        out.push_str("\n<section class=\"bmd-diagrams\">\n")
+        for blk in doc.blocks {
+            if blk is .Mermaid { source, .. } {
+                let rendered = try {
+                    mermaid.render_svg(source, style)?
+                } catch {
+                    e => "<!-- mermaid error at line ${e.line()}, col ${e.col()} -->"
+                }
+                if rendered.starts_with("<svg") {
+                    out.push_str("<div class=\"bmd-diagram\">")
+                    out.push_str(rendered)
+                    out.push_str("</div>\n")
+                } else {
+                    out.push_str(rendered)
+                    out.push_str("\n")
+                }
+            }
+        }
+        out.push_str("</section>\n")
+    }
+
+    out.push_str("\n</main>\n</body>\n</html>\n")
+    bytes_to_str_lossy(out)
+}

@@ -1,0 +1,271 @@
+namespace bmd
+
+pub const VERSION: str = "0.1.0"
+
+@derive(Copy, Eq)
+pub enum OutputMode {
+    Gui
+    Terminal
+    Html
+    MermaidSvg
+}
+
+pub struct CliConfig {
+    pub mode: OutputMode
+    pub dark: bool
+    pub watch: bool
+    pub demo: bool
+    pub width: u64
+    pub target: str
+    pub show_help: bool
+    pub show_version: bool
+}
+
+pub fn parse_cli_args(args: [str]) -> Result<CliConfig, str> {
+    let cfg = CliConfig {
+        mode: .Gui
+        dark: true
+        watch: true
+        demo: false
+        width: 88u64
+        target: ""
+        show_help: false
+        show_version: false
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            cfg.show_help = true
+        } else if a == "-V" || a == "--version" {
+            cfg.show_version = true
+        } else if a == "-t" || a == "--term" || a == "--ansi" {
+            cfg.mode = .Terminal
+        } else if a == "--html" {
+            cfg.mode = .Html
+        } else if a == "--mermaid" {
+            cfg.mode = .MermaidSvg
+        } else if a == "--light" {
+            cfg.dark = false
+        } else if a == "--dark" {
+            cfg.dark = true
+        } else if a == "--no-watch" {
+            cfg.watch = false
+        } else if a == "--demo" {
+            cfg.demo = true
+        } else if a == "--width" || a == "-w" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value after $a")
+            }
+            i = i + 1u64
+            let parsed = try {
+                std.num.parse_u64(args[i])?
+            } catch {
+                std.Malformed { .. } => return .Err("invalid --width value: ${args[i]}")
+                std.Overflow { .. } => return .Err("width too large: ${args[i]}")
+            }
+            cfg.width = parsed
+        } else if a == "-" {
+            cfg.target = "-"
+        } else if a.starts_with("-") {
+            return .Err("unknown option: $a (run `bmd --help`)")
+        } else if cfg.target.is_empty() {
+            cfg.target = a.clone()
+        } else {
+            return .Err("unexpected extra argument: $a")
+        }
+        i = i + 1u64
+    }
+    .Ok(move cfg)
+}
+
+pub fn help_text() -> str {
+    "bmd ${VERSION} — Native Markdown, Mermaid & LaTeX viewer (zero Electron, zero unsafe, offline)
+
+USAGE:
+  bmd [OPTIONS] [FILE | DIR | -]
+
+MODES:
+  (default)        Open native GPU desktop window with live reload
+  -t, --term       Render ANSI-styled Markdown to stdout (great for SSH / pipes)
+  --html           Export standalone HTML5 with inlined Mermaid SVGs to stdout
+  --mermaid        Render a Mermaid diagram (.mmd) directly to SVG on stdout
+  --demo           Open the built-in interactive showcase document
+
+OPTIONS:
+  --dark / --light Initial color theme (default: --dark)
+  --no-watch       Disable automatic live reload on file changes
+  -w, --width N    Terminal wrap width for -t mode (default: 88)
+  -h, --help       Show this help
+  -V, --version    Show version
+
+SHORTCUTS (GUI):
+  t                Toggle Dark / Light theme
+  s / Cmd+B        Toggle Files & Outline sidebar
+  r / Cmd+R        Reload current file
+  Backspace        Navigate back after clicking a relative .md link
+  q / Cmd+Q        Quit
+"
+}
+
+fn read_all_stdin() -> Result<str, str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0u64 {}
+        .Ok(buf.to_str()?)
+    } catch {
+        std.sys.IoError { .. } => .Err("failed reading stdin")
+        std.Malformed { .. } => .Err("stdin is not valid UTF-8")
+    }
+}
+
+fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+fn load_input_text(cfg: CliConfig) -> Result<(str, str, str, Vec<DocFile>), str> needs { std.sys.Fs, std.sys.Stdio } {
+    if cfg.demo {
+        return .Ok(("Demo", "", demo_markdown(), Vec.new<DocFile>()))
+    }
+    if cfg.target == "-" {
+        let src = match read_all_stdin() {
+            .Ok(s) => move s
+            .Err(e) => return .Err(move e)
+        }
+        return .Ok(("stdin", "", move src, Vec.new<DocFile>()))
+    }
+    if cfg.target.is_empty() {
+        if !(cfg.mode is .Gui) {
+            let src = match read_all_stdin() {
+                .Ok(s) => move s
+                .Err(e) => return .Err(move e)
+            }
+            return .Ok(("stdin", "", move src, Vec.new<DocFile>()))
+        }
+        // In GUI mode with no path: open README.md if present, else discover docs in `.`, else showcase demo.
+        let files = discover_markdown_files(".")
+        if (std.sys.Fs.exists("README.md") ?? false) {
+            let src = try {
+                std.sys.Fs.read_text("README.md")?
+            } catch {
+                std.sys.IoError { .. } => return .Err("failed to read README.md")
+                std.Malformed { .. } => return .Err("README.md is not valid UTF-8")
+            }
+            return .Ok(("README.md", "README.md", move src, move files))
+        }
+        if !files.is_empty() {
+            let first_path = files[0u64].path.clone()
+            let first_name = files[0u64].name.clone()
+            let src = try {
+                std.sys.Fs.read_text(first_path)?
+            } catch {
+                std.sys.IoError { .. } => return .Err("failed to read $first_path")
+                std.Malformed { .. } => return .Err("$first_path is not valid UTF-8")
+            }
+            return .Ok((move first_name, move first_path, move src, move files))
+        }
+        return .Ok(("Demo", "", demo_markdown(), Vec.new<DocFile>()))
+    }
+
+    if is_directory(cfg.target) {
+        let files = discover_markdown_files(cfg.target)
+        if files.is_empty() {
+            return .Err("no Markdown files found under ${cfg.target}")
+        }
+        // Prefer README.md if present in the directory.
+        let pick: u64 = 0u64
+        for i in 0u64..files.len() {
+            if files[i].name == "README.md" || files[i].name == "readme.md" {
+                pick = i
+                break
+            }
+        }
+        let chosen_path = files[pick].path.clone()
+        let chosen_name = files[pick].name.clone()
+        let src = try {
+            std.sys.Fs.read_text(chosen_path)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to read $chosen_path")
+            std.Malformed { .. } => return .Err("$chosen_path is not valid UTF-8")
+        }
+        return .Ok((move chosen_name, move chosen_path, move src, move files))
+    }
+
+    let src = try {
+        std.sys.Fs.read_text(cfg.target)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("cannot read file: ${cfg.target}")
+        std.Malformed { .. } => return .Err("file is not valid UTF-8: ${cfg.target}")
+    }
+    let dir = parent_dir_or_dot(cfg.target)
+    let files = if cfg.mode is .Gui { discover_markdown_files(dir) } else { Vec.new<DocFile>() }
+    .Ok((file_basename(cfg.target), cfg.target.clone(), move src, move files))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let raw_args = std.os.args()
+        let cfg = match parse_cli_args(raw_args.view_of()) {
+            .Ok(c) => move c
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bmd: $err")
+                return 2u8
+            }
+        }
+        if cfg.show_help {
+            return write_stdout(help_text())
+        }
+        if cfg.show_version {
+            return write_stdout("bmd $VERSION\n")
+        }
+
+        let loaded = match load_input_text(cfg) {
+            .Ok(v) => move v
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bmd: $err")
+                return 1u8
+            }
+        }
+        let title = move loaded.0
+        let path = move loaded.1
+        let src = move loaded.2
+        let files = move loaded.3
+
+        match cfg.mode {
+            .Terminal => {
+                let ansi = render_terminal(src, cfg.width)
+                write_stdout(ansi)
+            }
+            .Html => {
+                let html = render_html_standalone(title, src, cfg.dark)
+                write_stdout(html)
+            }
+            .MermaidSvg => {
+                match mermaid_to_svg(src, cfg.dark) {
+                    .Ok(svg_out) => write_stdout(svg_out)
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("bmd: $err")
+                        1u8
+                    }
+                }
+            }
+            .Gui => {
+                let stamp = if path.is_empty() { Option<FileStamp>.None } else { file_stamp(path) }
+                let state = ViewerState.from_source(
+                    move title,
+                    move path,
+                    move src,
+                    ViewerOptions { dark: cfg.dark, watch_enabled: cfg.watch },
+                    stamp,
+                    move files,
+                )
+                run_gui(move state)
+            }
+        }
+    }
+}
