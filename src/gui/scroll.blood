@@ -1,0 +1,411 @@
+namespace bmd
+
+// ============================================================================
+// Scroll-Spy, Virtualized Viewport Window, Height Reconciliation & Outline Sync
+// ============================================================================
+
+@inline
+pub fn doc_scroll_id() -> ui.Id {
+    ui.key("root").child("workspace").child("doc_scroll")
+}
+
+@inline
+pub fn doc_col_id() -> ui.Id {
+    doc_scroll_id().child("doc_col")
+}
+
+@inline
+pub fn doc_frontmatter_id() -> ui.Id {
+    doc_col_id().child("frontmatter")
+}
+
+@inline
+pub fn doc_block_id(bi: u64) -> ui.Id {
+    doc_col_id().child("blk").index(bi)
+}
+
+@inline
+priv fn outline_scroll_id() -> ui.Id {
+    ui.key("root").child("sidebar").child("sb_body").child("outline_list")
+}
+
+priv fn find_heading_index(headings: [HeadingEntry], block_index: u64) -> Option<u64> {
+    for hi in 0u64..headings.len() {
+        if headings[hi].block_index == block_index {
+            return .Some(hi)
+        }
+    }
+    .None
+}
+
+@inline
+priv fn find_cached_node(d: ui.engine.Decl, id: ui.Id, mut cached_ix: u64) -> Option<u64> {
+    if cached_ix < d.len() && d.id[cached_ix] == id {
+        return .Some(cached_ix)
+    }
+    match d.find(id) {
+        .Some(ix) => {
+            let u = ix.to_u64()
+            cached_ix = u
+            .Some(u)
+        }
+        .None => .None
+    }
+}
+
+@inline
+priv fn rect_of_cached(w: ui.Scene<GuiMsg>, id: ui.Id, mut cached_ix: u64) -> Option<ui.Rect> {
+    let .Some(u) = find_cached_node(w.slab.v.decl, id, mut cached_ix) else { return .None }
+    if u >= w.slab.shown.presented.len() || u >= w.slab.shown.id.len() || w.slab.shown.id[u] != id {
+        return .None
+    }
+    .Some(w.slab.shown.presented[u])
+}
+
+@inline
+priv fn scroll_max_at(w: ui.Scene<GuiMsg>, sr: ui.Rect, fallback: f32) -> f32 {
+    match w.scroll_range(sr.x + 12.0, sr.y + 12.0) {
+        .Some(rng) => rng.most
+        .None => fallback
+    }
+}
+
+@inline
+priv fn doc_estimated_total_h(s: ViewerState) -> f32 {
+    DOC_PAD_X * 2.0 + s.fm_stride + ui.engine.points(s.block_heights.total()) + DOC_BOTTOM_PAD
+}
+
+priv fn reset_scroll_to_top(mut w: ui.Scene<GuiMsg>, id: ui.Id) -> bool {
+    let cur = w.scroll_of(id)
+    if cur > 0.0 {
+        let _ = w.eph.scroll_by(id, 0.0 - cur, cur + 1.0, w.now_ns)
+        w.scroll_moved = true
+        return true
+    }
+    false
+}
+
+/// Harvest exact laid-out heights of currently realized top-level blocks in O(realized_blocks)
+/// by walking direct children of `doc_col` once (zero O(N^2) `Decl.find` scans).
+/// When newly revealed blocks above the viewport change height vs their Fenwick estimate,
+/// compensates `scroll_y` so visible content stays anchored without jumping.
+@overflow(wrap)
+priv fn reconcile_realized_heights(mut s: ViewerState, mut w: ui.Scene<GuiMsg>, scroll_id: ui.Id, sr: ui.Rect) {
+    if w.frames == s.last_reconciled_frame { return }
+    s.last_reconciled_frame = w.frames
+    let adjust_anchor = s.pending_anchor_check
+    s.pending_anchor_check = false
+    if s.vis_chunk_first >= s.vis_chunk_end || s.vis_chunk_end > s.doc_chunks.len() { return }
+
+    let d = w.slab.v.decl
+    let shown = w.slab.shown
+    let col_id = doc_col_id()
+    let .Some(col_ix) = find_cached_node(d, col_id, mut s.cached_col_node) else { return }
+    let end = d.end[col_ix].to_u64()
+    let fm_id = doc_frontmatter_id()
+    let vtop_id = col_id.child("vtop")
+    let vbot_id = col_id.child("vbot")
+    let bpad_id = col_id.child("bottom_pad")
+    let blk_scope = col_id.child("blk")
+
+    let cur_bi = s.doc_chunks[s.vis_chunk_first].start
+    let end_bi = s.doc_chunks[s.vis_chunk_end - 1u64].end
+    let n_pres = shown.presented.len()
+    let n_sid = shown.id.len()
+    let col_y: f32 = if col_ix < n_pres { shown.presented[col_ix].y } else { sr.y }
+    let cur_y: f32 = if adjust_anchor { w.eph.scroll_at(scroll_id, w.now_ns).x } else { 0.0 }
+    let delta_above: f32 = 0.0
+
+    let j = col_ix + 1u64
+    while j < end {
+        let next_j = d.end[j].to_u64()
+        if j < n_pres && j < n_sid {
+            let cid = d.id[j]
+            if cid == fm_id {
+                let new_fm = shown.presented[j].h + DOC_BLOCK_GAP
+                if new_fm > 0.0 {
+                    if adjust_anchor && (shown.presented[j].y + shown.presented[j].h - col_y - cur_y) <= 4.0 {
+                        delta_above = delta_above + (new_fm - s.fm_stride)
+                    }
+                    s.fm_stride = new_fm
+                }
+            } else if cid != vtop_id && cid != vbot_id && cid != bpad_id {
+                let scan = cur_bi
+                while scan < end_bi {
+                    if cid == blk_scope.index(scan) {
+                        let actual_u = ui.engine.height_units(shown.presented[j].h + DOC_BLOCK_GAP)
+                        if adjust_anchor && (shown.presented[j].y + shown.presented[j].h - col_y - cur_y) <= 4.0 {
+                            let old_u = s.block_heights.height(scan)
+                            if actual_u != old_u {
+                                delta_above = delta_above + ui.engine.points(actual_u - old_u)
+                            }
+                        }
+                        let _ = s.block_heights.set(scan, actual_u)
+                        cur_bi = scan + 1u64
+                        break
+                    }
+                    scan = scan + 1u64
+                }
+            }
+        }
+        if next_j <= j { break }
+        j = next_j
+    }
+
+    if adjust_anchor && delta_above.abs() > 0.5 && cur_y > 0.0 && (cur_y - s.last_scroll_y).abs() <= sr.h {
+        let est_total = doc_estimated_total_h(s)
+        let est_most = if est_total > sr.h { est_total - sr.h } else { 0.0 }
+        let live_most = scroll_max_at(w, sr, est_most)
+        let most = if live_most > est_most { live_most } else { est_most }
+        let target_y = cur_y + delta_above
+        let eff_most = if most > target_y { most } else { target_y }
+        if w.eph.scroll_by(scroll_id, delta_above, eff_most, w.now_ns) {
+            w.scroll_moved = true
+            let after_y = w.eph.scroll_at(scroll_id, w.now_ns).x
+            s.last_scroll_y = s.last_scroll_y + (after_y - cur_y)
+        }
+    }
+}
+
+/// Slide the realized virtual chunk window when the viewport approaches the overscan margin.
+/// Returns `true` when the realized chunk range changed (caller should invalidate the scene).
+priv fn maybe_shift_virtual_window(mut s: ViewerState, scroll_y: f32, view_h: f32) -> bool {
+    let nc = s.doc_chunks.len()
+    if nc == 0u64 { return false }
+    if s.vis_chunk_first == 0u64 && s.vis_chunk_end >= nc { return false }
+    if s.vis_chunk_first >= s.vis_chunk_end || s.vis_chunk_end > nc {
+        let y0 = if scroll_y > OVERSCAN_ABOVE { scroll_y - OVERSCAN_ABOVE } else { 0.0 }
+        return select_virtual_window(mut s, y0, scroll_y + view_h + OVERSCAN_BELOW)
+    }
+
+    let first_blk = s.doc_chunks[s.vis_chunk_first].start
+    let end_blk = s.doc_chunks[s.vis_chunk_end - 1u64].end
+    let cur_top: f32 = if first_blk == 0u64 {
+        0.0
+    } else {
+        DOC_PAD_X + s.fm_stride + ui.engine.points(s.block_heights.top(first_blk))
+    }
+    let cur_bot: f32 = DOC_PAD_X + s.fm_stride + ui.engine.points(s.block_heights.top(end_blk))
+
+    let need_up = s.vis_chunk_first > 0u64 && scroll_y < cur_top + RECENTER_MARGIN
+    let need_down = s.vis_chunk_end < nc && scroll_y + view_h > cur_bot - RECENTER_MARGIN
+    if !need_up && !need_down {
+        return false
+    }
+    let y0 = if scroll_y > OVERSCAN_ABOVE { scroll_y - OVERSCAN_ABOVE } else { 0.0 }
+    let y1 = scroll_y + view_h + OVERSCAN_BELOW
+    select_virtual_window(mut s, y0, y1)
+}
+
+/// Scroll the Outline sidebar vertically only when needed so the highlighted heading
+/// stays comfortably inside the visible scroll viewport (never clipped past the top or bottom).
+/// Uses content-local coordinates relative to `outline_col` so repeated calls before re-layout
+/// never double-scroll.
+pub fn ensure_active_outline_visible(mut s: ViewerState, mut w: ui.Scene<GuiMsg>) -> bool {
+    if !s.show_sidebar || s.sidebar_tab != SidebarTab.Outline {
+        return false
+    }
+    let .Some(active_bi) = s.active_heading_block else {
+        s.sync_outline_scroll = false
+        return false
+    }
+    let .Some(hi) = find_heading_index(s.doc.headings.view_of(), active_bi) else {
+        s.sync_outline_scroll = false
+        return false
+    }
+    let outline_id = outline_scroll_id()
+    let .Some(sr) = w.rect_of(outline_id) else {
+        // Outline pane is not yet presented (e.g. just switched tab or opened sidebar);
+        // keep `sync_outline_scroll` set so the next frame scrolls it into view.
+        return false
+    }
+    let col_id = outline_id.child("outline_col")
+    let .Some(cr) = w.rect_of(col_id) else {
+        return false
+    }
+    let item_id = col_id.child("h$hi")
+    let .Some(ir) = w.rect_of(item_id) else {
+        return false
+    }
+    s.sync_outline_scroll = false
+
+    let fallback_most = if cr.h > sr.h { cr.h - sr.h } else { 0.0 }
+    let most = scroll_max_at(w, sr, fallback_most)
+    if most <= 0.0 {
+        return false
+    }
+
+    // Content-local position of the active heading inside `outline_col`, shifted by live scroll.
+    let cur_scroll = w.eph.scroll_at(outline_id, w.now_ns).x
+    let local_top = ir.y - cr.y
+    let local_bot = (ir.y + ir.h) - cr.y
+    let vis_top = local_top - cur_scroll
+    let vis_bot = local_bot - cur_scroll
+
+    let max_margin = sr.h * 0.25
+    let margin = if max_margin < 24.0 { max_margin } else { 24.0 }
+    let view_top = margin
+    let view_bot = sr.h - margin
+
+    let dy: f32 = 0.0
+    if vis_bot > view_bot {
+        dy = vis_bot - view_bot
+        // Never push a tall multi-line heading past the top edge of the viewport.
+        if vis_top - dy < 4.0 {
+            dy = vis_top - 4.0
+        }
+    } else if vis_top < view_top {
+        dy = vis_top - view_top
+    }
+    if dy == 0.0 {
+        return false
+    }
+    if w.eph.scroll_by(outline_id, dy, most, w.now_ns) {
+        w.scroll_moved = true
+        return true
+    }
+    false
+}
+
+/// Scroll the main document viewport to a heading/target block (or top), using live rects for
+/// materialized blocks and O(log N) Fenwick offsets + lazy materialization for virtualized blocks.
+pub fn apply_pending_scroll(mut s: ViewerState, mut w: ui.Scene<GuiMsg>) -> bool {
+    let scroll_id = doc_scroll_id()
+    if s.scroll_to_top {
+        s.scroll_to_top = false
+        s.sync_outline_scroll = false
+        s.pending_anchor_check = false
+        let win_changed = select_virtual_window(mut s, 0.0, s.last_view_h + OVERSCAN_BELOW)
+        s.pending_anchor_check = false
+        let doc_moved = reset_scroll_to_top(mut w, scroll_id)
+        let out_moved = reset_scroll_to_top(mut w, outline_scroll_id())
+        return doc_moved || out_moved || win_changed
+    }
+    let .Some(bi) = s.pending_scroll_block else {
+        if s.sync_outline_scroll {
+            return ensure_active_outline_visible(mut s, mut w)
+        }
+        return false
+    }
+    let .Some(sr) = rect_of_cached(w, scroll_id, mut s.cached_scroll_node) else { return false }
+    s.last_view_h = sr.h
+    reconcile_realized_heights(mut s, mut w, scroll_id, sr)
+    s.pending_scroll_block = .None
+
+    let est_total = doc_estimated_total_h(s)
+    let est_most = if est_total > sr.h { est_total - sr.h } else { 0.0 }
+    let live_most = scroll_max_at(w, sr, est_most)
+    let most = if live_most > est_most { live_most } else { est_most }
+
+    let moved = false
+    let target_id = doc_block_id(bi)
+    if w.rect_of(target_id) is .Some(tr) {
+        let dy = (tr.y - sr.y) - 20.0
+        if w.eph.scroll_by(scroll_id, dy, most, w.now_ns) {
+            w.scroll_moved = true
+            let after_y = w.scroll_of(scroll_id)
+            s.last_scroll_y = after_y
+            s.suppress_spy_once = true
+            moved = true
+            if maybe_shift_virtual_window(mut s, after_y, sr.h) {
+                moved = true
+            }
+        }
+    } else if bi < s.doc.blocks.len() {
+        let raw_y = DOC_PAD_X + s.fm_stride + ui.engine.points(s.block_heights.top(bi)) - 20.0
+        let target_y = if raw_y < 0.0 { 0.0 } else if raw_y > most { most } else { raw_y }
+        let cur_y = w.scroll_of(scroll_id)
+        let dy = target_y - cur_y
+        let eff_most = if most > target_y { most } else { target_y }
+        let win_changed = center_virtual_window_on_block(mut s, bi, target_y, sr.h)
+        if w.eph.scroll_by(scroll_id, dy, eff_most, w.now_ns) {
+            w.scroll_moved = true
+            s.last_scroll_y = w.scroll_of(scroll_id)
+            s.suppress_spy_once = true
+            moved = true
+        } else if win_changed {
+            moved = true
+        }
+    }
+    if s.sync_outline_scroll && ensure_active_outline_visible(mut s, mut w) {
+        moved = true
+    }
+    moved
+}
+
+/// Update `active_heading_block` in O(log H * log N) as the user scrolls, reconcile measured
+/// block heights, slide the virtualized viewport window lazily, and auto-scroll the Outline sidebar.
+/// Returns `true` when the active heading, virtualized window, or Outline scroll offset changed.
+@overflow(wrap)
+pub fn sync_active_heading_from_scroll(mut s: ViewerState, mut w: ui.Scene<GuiMsg>) -> bool {
+    let scroll_id = doc_scroll_id()
+    let .Some(sr) = rect_of_cached(w, scroll_id, mut s.cached_scroll_node) else { return false }
+
+    reconcile_realized_heights(mut s, mut w, scroll_id, sr)
+    let cur_y = w.eph.scroll_at(scroll_id, w.now_ns).x
+
+    let view_resized = (sr.h - s.last_view_h).abs() > 1.0
+    if view_resized {
+        s.last_view_h = sr.h
+    }
+    if cur_y == s.last_scroll_y && !view_resized {
+        if s.sync_outline_scroll {
+            return ensure_active_outline_visible(mut s, mut w)
+        }
+        return false
+    }
+    s.last_scroll_y = cur_y
+    let win_changed = maybe_shift_virtual_window(mut s, cur_y, sr.h)
+
+    if s.suppress_spy_once {
+        s.suppress_spy_once = false
+        let out_moved = if s.sync_outline_scroll { ensure_active_outline_visible(mut s, mut w) } else { false }
+        return win_changed || out_moved
+    }
+
+    let headings = s.doc.headings.view_of()
+    let nh = headings.len()
+    if nh == 0u64 {
+        return win_changed
+    }
+
+    // Binary search headings in O(log H * log N) against content-space threshold `cur_y + 72.0`.
+    let target_y = cur_y + 72.0
+    let base_y = DOC_PAD_X + s.fm_stride
+    let lo: u64 = 0u64
+    let hi: u64 = nh
+    let chosen_ix: u64 = 0u64
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let bi = headings[mid].block_index
+        let hy = base_y + ui.engine.points(s.block_heights.top(bi))
+        if hy <= target_y {
+            chosen_ix = mid
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let chosen = headings[chosen_ix].block_index
+
+    if w.scroll_range(sr.x + 12.0, sr.y + 12.0) is .Some(rng) {
+        if rng.most > 0.0 && cur_y >= rng.most - 2.0 {
+            chosen = headings[nh - 1u64].block_index
+        }
+    }
+    let changed = match s.active_heading_block {
+        .Some(prev) => prev != chosen
+        .None => true
+    }
+    if changed {
+        s.active_heading_block = .Some(chosen)
+        s.sidebar_rev = s.sidebar_rev + 1u64
+        s.sync_outline_scroll = true
+        let _ = ensure_active_outline_visible(mut s, mut w)
+        return true
+    }
+    if s.sync_outline_scroll && ensure_active_outline_visible(mut s, mut w) {
+        return true
+    }
+    win_changed
+}

@@ -1,0 +1,327 @@
+namespace bmd
+
+// ============================================================================
+// ANSI Terminal Renderer (`-t` / `--term`)
+//   Single-pass extension scan, CWE-150 escape sanitization for YAML frontmatter,
+//   GitHub Alert colored rails, GFM Footnotes, and BMP Unicode LaTeX math.
+// ============================================================================
+
+/// Write text to an ANSI terminal stream while stripping raw ESC/C0/DEL, UTF-8 C1 (`U+0080..009F`),
+/// and Bidi override controls (`U+202A..202E`, `U+2066..2069`) to prevent CWE-150 escape injection.
+@overflow(wrap)
+priv fn push_ansi_safe_text(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if c == 0x1Bu8 {
+            // Strip ESC and an immediately following CSI/OSC sequence if present.
+            i = i + 1u64
+            if i < n && b[i] == '[' {
+                i = i + 1u64
+                while i < n && !(b[i] >= 0x40u8 && b[i] <= 0x7Eu8) { i = i + 1u64 }
+                if i < n { i = i + 1u64 }
+            } else if i < n && b[i] == ']' {
+                i = i + 1u64
+                while i < n && b[i] != 0x07u8 && b[i] != 0x1Bu8 { i = i + 1u64 }
+                if i < n { i = i + 1u64 }
+            }
+            continue
+        }
+        if c < 0x20u8 || c == 0x7Fu8 {
+            if c == '\t' { out.push_byte(' ') }
+            i = i + 1u64
+            continue
+        }
+        // UTF-8 C1 control block U+0080..U+009F (`C2 80..9F`)
+        if c == 0xC2u8 && i + 1u64 < n && b[i + 1u64] >= 0x80u8 && b[i + 1u64] <= 0x9Fu8 {
+            i = i + 2u64
+            continue
+        }
+        // UTF-8 Bidi overrides U+202A..U+202E (`E2 80 AA..AE`) and isolates U+2066..U+2069 (`E2 81 A6..A9`)
+        if c == 0xE2u8 && i + 2u64 < n {
+            let b1 = b[i + 1u64]
+            let b2 = b[i + 2u64]
+            if (b1 == 0x80u8 && b2 >= 0xAAu8 && b2 <= 0xAEu8)
+                || (b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8)
+            {
+                i = i + 3u64
+                continue
+            }
+        }
+        out.push_byte(c)
+        i = i + 1u64
+    }
+}
+
+/// Render Markdown containing top-level GitHub Alerts to ANSI by delegating normal segments
+/// and alert inner bodies to `md.to_ansi` and wrapping each alert in a colored left rail.
+@overflow(wrap)
+priv fn render_ansi_with_alerts(src: str, cols: u64) -> str {
+    let sb: [u8] = src
+    let n = sb.len()
+    let alert_starts = Vec.new<u64>()
+    let alert_ends = Vec.new<u64>()
+    let alert_kinds = Vec.new<AlertKind>()
+
+    md.parse_events(src, md.Flavor.Document) { batch, mut _ =>
+        let qd: u64 = 0u64
+        let ld: u64 = 0u64
+        let in_al = false
+        let al_start: u64 = 0u64
+        let al_kind = AlertKind.Note
+        let n_ev = batch.events.len()
+        for ei in 0u64..n_ev {
+            match batch.events[ei] {
+                .Quote { count } => {
+                    if qd == 0u64 && ld == 0u64 && count == 1u64 && ei + 1u64 < n_ev {
+                        if batch.events[ei + 1u64] is .Para { text, .. } {
+                            let pslice = text.slice(batch.text)
+                            if match_alert_para_prefix(pslice) is .Some((kind, rest_start)) {
+                                let has_body_in_para = rest_start < pslice.len() && has_non_ws_bytes(pslice[rest_start..pslice.len()])
+                                let has_next_block = ei + 2u64 < n_ev && !(batch.events[ei + 2u64] is .EndQuote { .. })
+                                if (has_body_in_para || has_next_block) && ei < batch.sources.len() {
+                                    in_al = true
+                                    al_kind = kind
+                                    al_start = batch.sources[ei].start
+                                }
+                            }
+                        }
+                    }
+                    qd = qd + count
+                }
+                .EndQuote { count } => {
+                    qd = if qd > count { qd - count } else { 0u64 }
+                    if in_al && qd == 0u64 {
+                        let al_end = if ei < batch.sources.len() { batch.sources[ei].end } else { n }
+                        if al_end > al_start && al_end <= n {
+                            alert_starts.push(al_start)
+                            alert_ends.push(al_end)
+                            alert_kinds.push(al_kind)
+                        }
+                        in_al = false
+                    }
+                }
+                .Item { position, .. } => {
+                    if position is .First { .. } { ld = ld + 1u64 }
+                }
+                .EndList { count, .. } => {
+                    ld = if ld > count { ld - count } else { 0u64 }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    if alert_starts.is_empty() {
+        return md.to_ansi(src, cols)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n + 256u64)
+    let cursor: u64 = 0u64
+    let inner_cols = if cols > 24u64 { cols - 2u64 } else { 22u64 }
+
+    for ai in 0u64..alert_starts.len() {
+        let s0 = alert_starts[ai]
+        let e0 = alert_ends[ai]
+        if s0 > cursor {
+            let chunk = ext_slice_str(sb, cursor, s0)
+            let rendered = md.to_ansi(chunk, cols)
+            if !rendered.is_empty() {
+                out.push_str(rendered)
+                if !rendered.ends_with("\n") { out.push_byte('\n') }
+            }
+        }
+        let kind = alert_kinds[ai]
+        let col_esc = alert_ansi_color(kind)
+        out.push_str(col_esc)
+        out.push_str("│\x1b[0m \x1b[1m")
+        out.push_str(col_esc)
+        out.push_str(alert_icon(kind))
+        out.push_byte(' ')
+        out.push_str(alert_title(kind))
+        out.push_str("\x1b[0m\n")
+
+        let inner_md = extract_alert_inner_markdown(sb, s0, e0)
+        let inner_ansi = md.to_ansi(inner_md, inner_cols)
+        let ib: [u8] = inner_ansi
+        let ip: u64 = 0u64
+        while ip < ib.len() {
+            let (ile, inxt) = ext_scan_line(ib, ip)
+            // Skip a single trailing empty line emitted by md.to_ansi.
+            if inxt >= ib.len() && ile == ip { break }
+            out.push_str(col_esc)
+            out.push_str("│\x1b[0m ")
+            out.push_bytes(ib[ip..ile])
+            out.push_byte('\n')
+            ip = inxt
+        }
+        out.push_byte('\n')
+        cursor = e0
+        // Skip newline right after alert block
+        if cursor < n && sb[cursor] == '\r' { cursor = cursor + 1u64 }
+        if cursor < n && sb[cursor] == '\n' { cursor = cursor + 1u64 }
+    }
+    if cursor < n {
+        let tail = ext_slice_str(sb, cursor, n)
+        out.push_str(md.to_ansi(tail, cols))
+    }
+    out.into_str_lossy()
+}
+
+priv fn write_frontmatter_ansi(mut out: std.bytes.Bytes, fm: Frontmatter) {
+    if fm.entries.is_empty() { return }
+    for i in 0u64..fm.entries.len() {
+        let e = fm.entries[i]
+        out.push_str("\x1b[2m")
+        push_ansi_safe_text(mut out, e.key)
+        out.push_str(":\x1b[0m ")
+        push_ansi_safe_text(mut out, e.value)
+        out.push_byte('\n')
+    }
+    out.push_str("\x1b[2m────────────────────────────────\x1b[0m\n\n")
+}
+
+@overflow(wrap)
+priv fn write_footnotes_ansi(mut out: std.bytes.Bytes, footnotes: [ResolvedFootnote], cols: u64) {
+    if footnotes.is_empty() { return }
+    out.push_str("\n\x1b[2m────────────────────────────────\x1b[0m\n\x1b[1mFootnotes\x1b[0m\n")
+    let fn_cols = if cols > 24u64 { cols - 4u64 } else { 20u64 }
+    let fn_math = Vec.new<ExtractedMath>()
+    for fi in 0u64..footnotes.len() {
+        let f = footnotes[fi]
+        let f_bytes: [u8] = f.body
+        let fmask = scan_ext_mask(f_bytes)
+        fn_math.clear()
+        let fn_prep_opt = if fmask.has_dollar || fmask.has_math_fence {
+            shield_document_math(
+                f.body,
+                MathShieldFlags {
+                    has_dollar: fmask.has_dollar
+                    has_math_fence: fmask.has_math_fence
+                    unicode_direct_for_ansi: true
+                },
+                mut fn_math,
+            )
+        } else {
+            Option<str>.None
+        }
+        let fn_ansi = match fn_prep_opt {
+            .Some(p) => md.to_ansi(p, fn_cols)
+            .None => md.to_ansi(f.body, fn_cols)
+        }
+        let fb: [u8] = fn_ansi
+        let fp: u64 = 0u64
+        let first_line = true
+        while fp < fb.len() {
+            let nl = std.bytes.find_byte(fb, fp, fb.len(), '\n')
+            let fle = if nl > fp && fb[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+            let fnxt = if nl < fb.len() { nl + 1u64 } else { fb.len() }
+            if fnxt >= fb.len() && fle == fp { break }
+            if first_line {
+                out.push_str("\x1b[2m[")
+                out.push_u64(f.number)
+                out.push_str("]\x1b[0m ")
+                first_line = false
+            } else {
+                out.push_str("    ")
+            }
+            out.push_bytes(fb[fp..fle])
+            out.push_byte('\n')
+            fp = fnxt
+        }
+    }
+}
+
+priv fn render_terminal_prepared(
+    prep_src: str,
+    cols: u64,
+    maybe_alert: bool,
+    fm_opt: Option<Frontmatter>,
+    footnotes: [ResolvedFootnote],
+) -> str {
+    let main_ansi = if maybe_alert {
+        render_ansi_with_alerts(prep_src, cols)
+    } else {
+        md.to_ansi(prep_src, cols)
+    }
+    let has_fm_entries = match fm_opt {
+        .Some(fm) => !fm.entries.is_empty()
+        .None => false
+    }
+    if !has_fm_entries && footnotes.is_empty() {
+        return main_ansi
+    }
+
+    let out = std.bytes.Bytes.with_capacity(main_ansi.len() + 256u64)
+    if fm_opt is .Some(fm) {
+        write_frontmatter_ansi(mut out, fm)
+    }
+    out.push_str(main_ansi)
+    if !footnotes.is_empty() {
+        if !main_ansi.is_empty() && !main_ansi.ends_with("\n") {
+            out.push_byte('\n')
+        }
+        write_footnotes_ansi(mut out, footnotes, cols)
+    }
+    out.into_str_lossy()
+}
+
+priv fn render_terminal_after_fn(
+    step1_src: str,
+    cols: u64,
+    mask: ExtScanMask,
+    fm_opt: Option<Frontmatter>,
+    footnotes: [ResolvedFootnote],
+) -> str {
+    let math_scratch = Vec.new<ExtractedMath>()
+    let shielded_opt = if mask.has_dollar || mask.has_math_fence {
+        shield_document_math(
+            step1_src,
+            MathShieldFlags {
+                has_dollar: mask.has_dollar
+                has_math_fence: mask.has_math_fence
+                unicode_direct_for_ansi: true
+            },
+            mut math_scratch,
+        )
+    } else {
+        Option<str>.None
+    }
+    match shielded_opt {
+        .Some(s) => render_terminal_prepared(s, cols, mask.has_alert, fm_opt, footnotes)
+        .None => render_terminal_prepared(step1_src, cols, mask.has_alert, fm_opt, footnotes)
+    }
+}
+
+/// Render Markdown to ANSI-styled terminal text with YAML frontmatter, GitHub Alerts,
+/// GFM Footnotes, and Unicode inline/display LaTeX math.
+pub fn render_terminal(src: str, width: u64) -> str {
+    let cols = if width == 0u64 { 88u64 } else { width }
+    let fm_split = split_frontmatter(src)
+    let has_fm = fm_split.fm is .Some(_)
+    let body_src: view str = src[fm_split.body_start..src.len()]
+    let body_bytes: [u8] = body_src
+    let mask = scan_ext_mask(body_bytes)
+    let maybe_math = mask.has_dollar || mask.has_math_fence
+
+    // Zero-overhead fast path when none of the 4 modern extensions appear in the input.
+    if !has_fm && !mask.has_fn_def && !maybe_math && !mask.has_alert {
+        return md.to_ansi(src, cols)
+    }
+
+    let fn_res = if mask.has_fn_def {
+        process_footnotes(body_src, true)
+    } else {
+        FootnoteResult {
+            has_footnotes: false
+            clean_body: .None
+            footnotes: Vec.new<ResolvedFootnote>()
+        }
+    }
+    match fn_res.clean_body {
+        .Some(cb) => render_terminal_after_fn(cb, cols, mask, fm_split.fm, fn_res.footnotes.view_of())
+        .None => render_terminal_after_fn(body_src, cols, mask, fm_split.fm, fn_res.footnotes.view_of())
+    }
+}

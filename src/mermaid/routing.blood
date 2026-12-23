@@ -1,0 +1,2514 @@
+namespace bmd
+
+// ============================================================================
+// Virtual Nodes, BIT Crossing Minimization, PAV Alignment, CSR Gap-Lane Bus
+// Planning, Concentric Back-Edge Routing & Decomposed Graph Scene Emission
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct MmdVNode {
+    real_idx: Option<u64>
+    edge_idx: u64
+    along: f32
+    box_center: f32
+    across: f32
+    rank: u32
+    sub: Option<u64>
+    cluster_key: u32
+}
+
+@derive(Copy)
+priv struct MmdPavBlk {
+    start: u64
+    end: u64
+    sum_wy: f64
+    sum_w: f64
+}
+
+@derive(Copy)
+priv struct MmdBusSeg {
+    edge_idx: u64
+    gap_idx: u64
+    start_c: f32
+    end_c: f32
+    lo: f32
+    hi: f32
+    lane: u32
+}
+
+@derive(Copy)
+priv struct MmdPortEntry {
+    edge_idx: u64
+    other_coord: f32
+}
+
+// --- Stage intermediate records for decomposed `mmd_layout_graph_dir` ---
+
+priv struct MmdGraphMetrics {
+    node_text: Vec<MmdMeasuredText>
+    node_w: Vec<f32>
+    node_h: Vec<f32>
+    node_sub: Vec<Option<u64>>
+    edge_text: Vec<MmdMeasuredText>
+    node_loop_extra: Vec<f32>
+    sub_parent: Vec<Option<u64>>
+    sub_title_w: Vec<f32>
+    sub_title_h: Vec<f32>
+    sub_enter: Vec<u32>
+    sub_exit: Vec<u32>
+    sub_depth: Vec<u32>
+    sub_order: Vec<u64>
+}
+
+priv struct MmdVirtualGraph {
+    e_active: Vec<bool>
+    e_self: Vec<bool>
+    reversed: Vec<bool>
+    ranks: Vec<u32>
+    num_layers: u64
+    max_layer_w: u64
+    s_has_r: Vec<bool>
+    s_min_r: Vec<u32>
+    s_max_r: Vec<u32>
+    vnodes: Vec<MmdVNode>
+    edge_dummies: Vec<Vec<u64>>
+    layers: Vec<Vec<u64>>
+    pos: Vec<u32>
+    next_off: Vec<u32>
+    next_adj: Vec<u64>
+    prev_off: Vec<u32>
+    prev_adj: Vec<u64>
+}
+
+priv struct MmdCoords {
+    node_rects: Vec<MmdRect>
+    sub_rects: Vec<MmdRect>
+    sub_title_rects: Vec<MmdRect>
+    dummy_coords: Vec<Vec<MmdPt>>
+    rank_y: Vec<f32>
+    rank_h: Vec<f32>
+    sub_exit_pad: Vec<f32>
+    sub_enter_pad: Vec<f32>
+    total_across: f32
+    base_rank_gap: f32
+}
+
+priv struct MmdPortBusPlan {
+    out_port_pos: Vec<f32>
+    in_port_pos: Vec<f32>
+    bus_segs: Vec<MmdBusSeg>
+    edge_bus_first: Vec<Option<u64>>
+    edge_bus_last: Vec<Option<u64>>
+    gap_mid: Vec<f32>
+    gap_step: Vec<f32>
+    gap_half: Vec<f32>
+}
+
+priv struct MmdBackRoutePlan {
+    has_backs: bool
+    back_is_back: Vec<bool>
+    back_polylines: Vec<Vec<MmdPt>>
+    back_pill_center: Vec<Option<MmdPt>>
+}
+
+// --- Crossing minimization (barycenter + O(E log V) Fenwick BIT) & PAV ---
+
+@overflow(wrap)
+priv fn mmd_barycenter_sort_layer(
+    mut layer: Vec<u64>,
+    adj_off: [u32],
+    adj_data: [u64],
+    pos: [u32],
+    vnodes: [MmdVNode],
+    has_subs: bool,
+    mut keys: Vec<f32>,
+    mut ckeys: Vec<u32>,
+) -> bool {
+    let m = layer.len()
+    if m < 2u64 { return false }
+    keys.clear()
+    ckeys.clear()
+    for k in 0u64..m {
+        let vn = layer[k]
+        let s0 = adj_off[vn].to_u64()
+        let s1 = adj_off[vn + 1u64].to_u64()
+        let deg = s1 - s0
+        let bc: f32 = if deg == 0u64 {
+            k.to_f32()
+        } else {
+            let sum: f32 = 0.0
+            for j in s0..s1 {
+                sum = sum + pos[adj_data[j]].to_f32()
+            }
+            sum / deg.to_f32()
+        }
+        keys.push(bc)
+        ckeys.push(if has_subs { vnodes[vn].cluster_key } else { 0u32 })
+    }
+    let moved = false
+    for i in 1u64..m {
+        let kv = layer[i]
+        let kc = ckeys[i]
+        let kk = keys[i]
+        let j = i
+        while j > 0u64 {
+            let swap = if has_subs && ckeys[j - 1u64] != kc {
+                ckeys[j - 1u64] > kc
+            } else {
+                keys[j - 1u64] - kk > 1e-4
+            }
+            if !swap { break }
+            layer[j] = layer[j - 1u64]
+            ckeys[j] = ckeys[j - 1u64]
+            keys[j] = keys[j - 1u64]
+            j = j - 1u64
+        }
+        if j != i {
+            layer[j] = kv
+            ckeys[j] = kc
+            keys[j] = kk
+            moved = true
+        }
+    }
+    moved
+}
+
+/// Counts inter-layer edge crossings in O(E log V) using a Fenwick tree (BIT).
+/// Queries all outgoing edges of each upper vertex `u` before inserting them so edges
+/// sharing a source vertex never count as crossing each other regardless of adjacency order.
+@overflow(wrap)
+priv fn mmd_count_crossings(
+    layers: [Vec<u64>],
+    next_off: [u32],
+    next_data: [u64],
+    pos: [u32],
+    mut bit: Vec<u32>,
+) -> u64 {
+    if layers.len() < 2u64 { return 0u64 }
+    let total: u64 = 0u64
+    for r in 0u64..(layers.len() - 1u64) {
+        let cur = layers[r].view_of()
+        let m_cur = cur.len()
+        let m_next = layers[r + 1u64].len()
+        if m_cur <= 1u64 || m_next <= 1u64 { continue }
+        let need = m_next + 1u64
+        if need > bit.len() {
+            bit.reserve(need - bit.len())
+            while bit.len() < need {
+                bit.push(0u32)
+            }
+        }
+        for i in 1u64..=m_next {
+            bit[i] = 0u32
+        }
+        let inserted: u64 = 0u64
+        for k in 0u64..m_cur {
+            let u = cur[k]
+            let s0 = next_off[u].to_u64()
+            let s1 = next_off[u + 1u64].to_u64()
+            if s0 >= s1 { continue }
+            if inserted > 0u64 {
+                for j in s0..s1 {
+                    let pv = pos[next_data[j]].to_u64() + 1u64
+                    let idx = if pv > m_next { m_next } else { pv }
+                    let le_cnt: u64 = 0u64
+                    while idx > 0u64 {
+                        le_cnt = le_cnt + bit[idx].to_u64()
+                        idx = idx & (idx - 1u64)
+                    }
+                    total = total + (inserted - le_cnt)
+                }
+            }
+            for j in s0..s1 {
+                let pv = pos[next_data[j]].to_u64() + 1u64
+                if pv <= m_next {
+                    let idx = pv
+                    while idx <= m_next {
+                        bit[idx] = bit[idx] + 1u32
+                        idx = idx + (idx - (idx & (idx - 1u64)))
+                    }
+                    inserted = inserted + 1u64
+                }
+            }
+        }
+    }
+    total
+}
+
+@overflow(wrap)
+priv fn mmd_pav_align_layer(
+    layer: [u64],
+    rg: [f32],
+    vnodes: [MmdVNode],
+    nbs_off: [u32],
+    nbs_data: [u64],
+    mut vx: Vec<f32>,
+    mut prefix: Vec<f64>,
+    mut blocks: Vec<MmdPavBlk>,
+) {
+    let m = layer.len()
+    if m == 0u64 { return }
+    prefix.clear()
+    blocks.clear()
+    let acc: f64 = 0.0
+    for k in 0u64..m {
+        let vn = layer[k]
+        let bc_off = vnodes[vn].box_center.to_f64()
+        let cur_c = vx[vn].to_f64() + bc_off
+        let s0 = nbs_off[vn].to_u64()
+        let s1 = nbs_off[vn + 1u64].to_u64()
+        let deg = s1 - s0
+        let want_c: f64 = if deg == 0u64 {
+            cur_c
+        } else {
+            let sum: f64 = 0.0
+            for j in s0..s1 {
+                let nb = nbs_data[j]
+                sum = sum + vx[nb].to_f64() + vnodes[nb].box_center.to_f64()
+            }
+            sum / deg.to_f64()
+        }
+        let tk = want_c - bc_off
+        let wk: f64 = if vnodes[vn].real_idx is .Some(_) {
+            if deg == 1u64 { 4.0 } else { 1.4 }
+        } else {
+            5.0
+        }
+        let off: f64 = if k == 0u64 { 0.0 } else { vnodes[layer[k - 1u64]].along.to_f64() + rg[k].to_f64() }
+        acc = acc + off
+        prefix.push(acc)
+        let cur = MmdPavBlk { start: k, end: k, sum_wy: (tk - acc) * wk, sum_w: wk }
+        while !blocks.is_empty() {
+            let prev = blocks[blocks.len() - 1u64]
+            if prev.sum_wy / prev.sum_w <= cur.sum_wy / cur.sum_w { break }
+            let _ = blocks.try_pop()
+            cur = MmdPavBlk {
+                start: prev.start
+                end: cur.end
+                sum_wy: prev.sum_wy + cur.sum_wy
+                sum_w: prev.sum_w + cur.sum_w
+            }
+        }
+        blocks.push(cur)
+    }
+    for bi in 0u64..blocks.len() {
+        let blk = blocks[bi]
+        let val = blk.sum_wy / blk.sum_w
+        for k in blk.start..=blk.end {
+            vx[layer[k]] = (val + prefix[k]).to_f32()
+        }
+    }
+}
+
+// --- Orthogonal lane coloring & port/label helpers ---
+
+/// Assigns non-overlapping, crossing-free bus lanes in every inter-rank gap.
+/// Pre-buckets segment indices by gap in one O(E) CSR pass instead of scanning all segments per gap.
+@inline(never)
+@overflow(wrap)
+priv fn mmd_assign_gap_lanes(mut segs: Vec<MmdBusSeg>, num_gaps: u64) -> Vec<u32> {
+    let gap_counts = Vec.filled<u32>(num_gaps, 0u32)
+    let n_segs = segs.len()
+    if n_segs == 0u64 { return gap_counts }
+    let gap_sz = Vec.filled<u32>(num_gaps, 0u32)
+    let total_valid: u64 = 0u64
+    for si in 0u64..n_segs {
+        let g = segs[si].gap_idx
+        if g < num_gaps {
+            gap_sz[g] = gap_sz[g] + 1u32
+            total_valid = total_valid + 1u64
+        }
+    }
+    let gap_off = Vec.with_capacity<u32>(num_gaps + 1u64)
+    let acc: u32 = 0u32
+    for gi in 0u64..num_gaps {
+        gap_off.push(acc)
+        acc = acc + gap_sz[gi]
+        gap_sz[gi] = 0u32
+    }
+    gap_off.push(acc)
+    let bucket_segs = Vec.filled<u64>(total_valid, 0u64)
+    for si in 0u64..n_segs {
+        let g = segs[si].gap_idx
+        if g < num_gaps {
+            let slot = (gap_off[g] + gap_sz[g]).to_u64()
+            bucket_segs[slot] = si
+            gap_sz[g] = gap_sz[g] + 1u32
+        }
+    }
+
+    let q = Vec.new<u64>()
+    for gi in 0u64..num_gaps {
+        let b_lo = gap_off[gi].to_u64()
+        let b_hi = gap_off[gi + 1u64].to_u64()
+        let m = b_hi - b_lo
+        if m == 0u64 { continue }
+        if m == 1u64 {
+            gap_counts[gi] = 1u32
+            continue
+        }
+        let adj = Vec.with_capacity<Vec<u64>>(m)
+        let indeg = Vec.filled<u32>(m, 0u32)
+        for _ in 0u64..m { adj.push(Vec.new<u64>()) }
+        for a in 0u64..m {
+            let sa = segs[bucket_segs[b_lo + a]]
+            for b in (a + 1u64)..m {
+                let sb = segs[bucket_segs[b_lo + b]]
+                // Only segments whose horizontal intervals overlap need distinct lanes.
+                if sa.lo > sb.hi + 8.0 || sb.lo > sa.hi + 8.0 { continue }
+                let a_right = sa.end_c > sa.start_c
+                let b_right = sb.end_c > sb.start_c
+                let a_above = if a_right && b_right {
+                    if std.f32.abs(sa.start_c - sb.start_c) > 0.5 { sa.start_c > sb.start_c } else { sa.end_c > sb.end_c }
+                } else if !a_right && !b_right {
+                    if std.f32.abs(sa.start_c - sb.start_c) > 0.5 { sa.start_c < sb.start_c } else { sa.end_c < sb.end_c }
+                } else {
+                    (sa.hi - sa.lo) >= (sb.hi - sb.lo)
+                }
+                if a_above {
+                    adj[a].push(b)
+                    indeg[b] = indeg[b] + 1u32
+                } else {
+                    adj[b].push(a)
+                    indeg[a] = indeg[a] + 1u32
+                }
+            }
+        }
+        let lanes = Vec.filled<u32>(m, 0u32)
+        q.clear()
+        for i in 0u64..m {
+            if indeg[i] == 0u32 { q.push(i) }
+        }
+        let qh: u64 = 0u64
+        while qh < q.len() {
+            let u = q[qh]
+            qh = qh + 1u64
+            let lu = lanes[u]
+            let au = adj[u].view_of()
+            for k in 0u64..au.len() {
+                let v = au[k]
+                if lu + 1u32 > lanes[v] { lanes[v] = lu + 1u32 }
+                if indeg[v] > 0u32 {
+                    indeg[v] = indeg[v] - 1u32
+                    if indeg[v] == 0u32 { q.push(v) }
+                }
+            }
+        }
+        let max_lane: u32 = 0u32
+        for i in 0u64..m {
+            let l = lanes[i]
+            segs[bucket_segs[b_lo + i]].lane = l
+            if l > max_lane { max_lane = l }
+        }
+        gap_counts[gi] = max_lane + 1u32
+    }
+    gap_counts
+}
+
+/// Exact boundary point on a node's exit/entry face for vertical (`horiz=false`) or horizontal (`horiz=true`) port.
+priv fn mmd_face_port(shape: mermaid.NodeShape, r: MmdRect, horiz: bool, is_end_face: bool, along_coord: f32) -> MmdPt {
+    if !horiz {
+        let px = std.f32.clamp(along_coord, r.x + 4.0, r.right() - 4.0)
+        let cx = r.cx()
+        let py: f32 = match shape {
+            .Diamond => {
+                let dx = std.f32.abs(px - cx)
+                let slope = if r.w > 1.0 { r.h / r.w } else { 1.0 }
+                let inset = std.f32.min(r.h * 0.45, dx * slope)
+                if is_end_face { r.bottom() - inset } else { r.y + inset }
+            }
+            .Circle | .DoubleCircle => {
+                let rad = std.f32.min(r.w, r.h) * 0.5
+                let dx = std.f32.clamp(px - cx, -rad * 0.92, rad * 0.92)
+                let dy = std.f32.sqrt(std.f32.max(0.0, rad * rad - dx * dx))
+                if is_end_face { r.cy() + dy } else { r.cy() - dy }
+            }
+            .Stadium => {
+                let rad = std.f32.min(r.w, r.h) * 0.5
+                let flat_half = std.f32.max(0.0, r.w * 0.5 - rad)
+                let adx = std.f32.abs(px - cx)
+                if adx <= flat_half {
+                    if is_end_face { r.bottom() } else { r.y }
+                } else {
+                    let cdx = std.f32.clamp(adx - flat_half, 0.0, rad * 0.92)
+                    let dy = std.f32.sqrt(std.f32.max(0.0, rad * rad - cdx * cdx))
+                    if is_end_face { r.cy() + dy } else { r.cy() - dy }
+                }
+            }
+            .Cylinder => {
+                let ry = mmd_cylinder_ry(r.h)
+                let rx = std.f32.max(1.0, r.w * 0.5)
+                let u = std.f32.clamp((px - cx) / rx, -0.92, 0.92)
+                let sag = ry * (1.0 - std.f32.sqrt(std.f32.max(0.0, 1.0 - u * u)))
+                if is_end_face { r.bottom() - sag } else { r.y + sag }
+            }
+            _ => if is_end_face { r.bottom() } else { r.y }
+        }
+        MmdPt.new(px, py)
+    } else {
+        let py = std.f32.clamp(along_coord, r.y + 4.0, r.bottom() - 4.0)
+        let cy = r.cy()
+        let px: f32 = match shape {
+            .Diamond => {
+                let dy = std.f32.abs(py - cy)
+                let slope = if r.h > 1.0 { r.w / r.h } else { 1.0 }
+                let inset = std.f32.min(r.w * 0.45, dy * slope)
+                if is_end_face { r.right() - inset } else { r.x + inset }
+            }
+            .Circle | .DoubleCircle => {
+                let rad = std.f32.min(r.w, r.h) * 0.5
+                let dy = std.f32.clamp(py - cy, -rad * 0.92, rad * 0.92)
+                let dx = std.f32.sqrt(std.f32.max(0.0, rad * rad - dy * dy))
+                if is_end_face { r.cx() + dx } else { r.cx() - dx }
+            }
+            .Stadium => {
+                let rad = std.f32.min(r.w, r.h) * 0.5
+                let dy = std.f32.clamp(py - cy, -rad * 0.92, rad * 0.92)
+                let dx = std.f32.sqrt(std.f32.max(0.0, rad * rad - dy * dy))
+                let cap_off = std.f32.max(0.0, r.w * 0.5 - rad)
+                if is_end_face { r.cx() + cap_off + dx } else { r.cx() - cap_off - dx }
+            }
+            _ => if is_end_face { r.right() } else { r.x }
+        }
+        MmdPt.new(px, py)
+    }
+}
+
+@overflow(wrap)
+priv fn mmd_sample_polyline_len(pts: [MmdPt], t_in: f32, total: f32) -> MmdPt {
+    let n = pts.len()
+    if n == 0u64 { return MmdPt {} }
+    if n == 1u64 || total < 1e-4 { return pts[0u64] }
+    let target = std.f32.clamp(t_in, 0.0, 1.0) * total
+    let acc: f32 = 0.0
+    for i in 0u64..(n - 1u64) {
+        let a = pts[i]
+        let b = pts[i + 1u64]
+        let seg = mmd_fast_dist(b.x - a.x, b.y - a.y)
+        if acc + seg >= target && seg > 1e-5 {
+            let f = (target - acc) / seg
+            return MmdPt.new(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
+        }
+        acc = acc + seg
+    }
+    pts[n - 1u64]
+}
+
+@overflow(wrap)
+priv fn mmd_polyline_len(pts: [MmdPt]) -> f32 {
+    let total: f32 = 0.0
+    if pts.len() < 2u64 { return 0.0 }
+    for i in 0u64..(pts.len() - 1u64) {
+        total = total + mmd_fast_dist(pts[i + 1u64].x - pts[i].x, pts[i + 1u64].y - pts[i].y)
+    }
+    total
+}
+
+@inline
+@overflow(wrap)
+priv fn mmd_label_hits_any(cand: MmdRect, nodes: [MmdRect], titles: [MmdRect], placed: [MmdRect]) -> bool {
+    for i in 0u64..nodes.len() {
+        if MmdRect.overlaps(cand, nodes[i], -3.0) { return true }
+    }
+    for i in 0u64..titles.len() {
+        if MmdRect.overlaps(cand, titles[i], -2.0) { return true }
+    }
+    for i in 0u64..placed.len() {
+        if MmdRect.overlaps(cand, placed[i], -4.0) { return true }
+    }
+    false
+}
+
+/// Place an edge label pill cleanly attached to its own polyline, clear of arrowheads, nodes, and titles.
+@inline(never)
+@overflow(wrap)
+priv fn mmd_place_edge_label_pill(
+    pts: [MmdPt],
+    pw: f32,
+    ph: f32,
+    nodes: [MmdRect],
+    titles: [MmdRect],
+    placed: [MmdRect],
+) -> MmdRect {
+    let total = mmd_polyline_len(pts)
+    let margin = if total > 44.0 { 20.0 / total } else { 0.35 }
+    let lo_t = std.f32.clamp(margin, 0.12, 0.45)
+    let hi_t = 1.0 - lo_t
+    let ts: [f32; 9] = [0.50, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.20, 0.80]
+    for ti in 0u64..9u64 {
+        let t = std.f32.clamp(ts[ti], lo_t, hi_t)
+        let pt = mmd_sample_polyline_len(pts, t, total)
+        let cand = MmdRect.new(pt.x - pw * 0.5, pt.y - ph * 0.5, pw, ph)
+        if !mmd_label_hits_any(cand, nodes, titles, placed) {
+            return cand
+        }
+    }
+    let offsets: [(f32, f32); 6] = [
+        (0.0, -(ph * 0.7 + 6.0)),
+        (0.0, ph * 0.7 + 6.0),
+        (-(pw * 0.55 + 6.0), 0.0),
+        (pw * 0.55 + 6.0, 0.0),
+        (0.0, -(ph * 1.4 + 10.0)),
+        (0.0, ph * 1.4 + 10.0),
+    ]
+    for ti in 0u64..3u64 {
+        let pt = mmd_sample_polyline_len(pts, std.f32.clamp(ts[ti], lo_t, hi_t), total)
+        for oi in 0u64..6u64 {
+            let (ox, oy) = offsets[oi]
+            let cand = MmdRect.new(pt.x + ox - pw * 0.5, pt.y + oy - ph * 0.5, pw, ph)
+            if !mmd_label_hits_any(cand, nodes, titles, placed) {
+                return cand
+            }
+        }
+    }
+    let mid = mmd_sample_polyline_len(pts, 0.5, total)
+    MmdRect.new(mid.x - pw * 0.5, mid.y - ph * 0.5, pw, ph)
+}
+
+@overflow(wrap)
+priv fn mmd_sort_ports_range(mut list: Vec<MmdPortEntry>, lo: u64, hi: u64) {
+    if hi <= lo + 1u64 { return }
+    for i in (lo + 1u64)..hi {
+        let key = list[i]
+        let j = i
+        while j > lo && list[j - 1u64].other_coord > key.other_coord {
+            list[j] = list[j - 1u64]
+            j = j - 1u64
+        }
+        list[j] = key
+    }
+}
+
+@overflow(wrap)
+priv fn mmd_sort_back_edges(mut list: Vec<u64>, edges: [MmdGraphEdge], ranks: [u32]) {
+    let m = list.len()
+    for a in 1u64..m {
+        let key_ei = list[a]
+        let ke = edges[key_ei]
+        let k_lo = if ranks[ke.from] < ranks[ke.to] { ranks[ke.from] } else { ranks[ke.to] }
+        let k_hi = if ranks[ke.from] > ranks[ke.to] { ranks[ke.from] } else { ranks[ke.to] }
+        let k_span = k_hi - k_lo
+        let b = a
+        while b > 0u64 {
+            let pei = list[b - 1u64]
+            let pe = edges[pei]
+            let p_lo = if ranks[pe.from] < ranks[pe.to] { ranks[pe.from] } else { ranks[pe.to] }
+            let p_hi = if ranks[pe.from] > ranks[pe.to] { ranks[pe.from] } else { ranks[pe.to] }
+            let p_span = p_hi - p_lo
+            if p_span > k_span || (p_span == k_span && p_lo > k_lo) {
+                list[b] = pei
+                b = b - 1u64
+            } else {
+                break
+            }
+        }
+        list[b] = key_ei
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn mmd_normalize_scene(
+    g: MmdGraph,
+    th: MmdTheme,
+    padding: f32,
+    title_font_pt: f32,
+    node_rects: [MmdRect],
+    node_sub: [Option<u64>],
+    sub_rects: [MmdRect],
+    sub_parent: [Option<u64>],
+    move fills: Vec<MmdRectFill>,
+    move tris: Vec<MmdTri>,
+    move strokes: Vec<MmdStroke>,
+    move labels: Vec<MmdLabel>,
+) -> MmdScene {
+    let has_b = false
+    let min_x: f32 = 0.0
+    let min_y: f32 = 0.0
+    let max_x: f32 = 0.0
+    let max_y: f32 = 0.0
+    for i in 0u64..fills.len() {
+        let f = fills[i]
+        if !has_b {
+            min_x = f.x; min_y = f.y; max_x = f.x + f.w; max_y = f.y + f.h; has_b = true
+        } else {
+            min_x = std.f32.min(min_x, f.x)
+            min_y = std.f32.min(min_y, f.y)
+            max_x = std.f32.max(max_x, f.x + f.w)
+            max_y = std.f32.max(max_y, f.y + f.h)
+        }
+    }
+    for i in 0u64..tris.len() {
+        let t = tris[i]
+        let tx0 = std.f32.min(t.a.x, std.f32.min(t.b.x, t.c.x))
+        let ty0 = std.f32.min(t.a.y, std.f32.min(t.b.y, t.c.y))
+        let tx1 = std.f32.max(t.a.x, std.f32.max(t.b.x, t.c.x))
+        let ty1 = std.f32.max(t.a.y, std.f32.max(t.b.y, t.c.y))
+        if !has_b {
+            min_x = tx0; min_y = ty0; max_x = tx1; max_y = ty1; has_b = true
+        } else {
+            min_x = std.f32.min(min_x, tx0)
+            min_y = std.f32.min(min_y, ty0)
+            max_x = std.f32.max(max_x, tx1)
+            max_y = std.f32.max(max_y, ty1)
+        }
+    }
+    for i in 0u64..strokes.len() {
+        let s = strokes[i]
+        let sx0 = std.f32.min(s.p0.x, s.p1.x)
+        let sy0 = std.f32.min(s.p0.y, s.p1.y)
+        let sx1 = std.f32.max(s.p0.x, s.p1.x)
+        let sy1 = std.f32.max(s.p0.y, s.p1.y)
+        if s.kind is .QuadBezier {
+            sx0 = std.f32.min(sx0, s.ctrl.x)
+            sy0 = std.f32.min(sy0, s.ctrl.y)
+            sx1 = std.f32.max(sx1, s.ctrl.x)
+            sy1 = std.f32.max(sy1, s.ctrl.y)
+        } else if s.kind is .Arc {
+            let rad = std.f32.max(0.0, s.p1.x)
+            sx0 = s.p0.x - rad; sy0 = s.p0.y - rad; sx1 = s.p0.x + rad; sy1 = s.p0.y + rad
+        }
+        if !has_b {
+            min_x = sx0; min_y = sy0; max_x = sx1; max_y = sy1; has_b = true
+        } else {
+            min_x = std.f32.min(min_x, sx0)
+            min_y = std.f32.min(min_y, sy0)
+            max_x = std.f32.max(max_x, sx1)
+            max_y = std.f32.max(max_y, sy1)
+        }
+    }
+
+    let title_str = match g.title {
+        .Some(t) => t.trim().clone()
+        .None => ""
+    }
+    let title_w = if title_str.is_empty() { 0.0 } else { mmd_measure_line(title_str, title_font_pt, 600u16) }
+    let title_h = if title_str.is_empty() { 0.0 } else { mmd_line_height(title_font_pt) }
+    let title_off: f32 = if title_str.is_empty() { 0.0 } else { title_h + 14.0 }
+
+    let content_w = if has_b { std.f32.max(1.0, max_x - min_x) } else { 100.0 }
+    let content_h = if has_b { std.f32.max(1.0, max_y - min_y) } else { 60.0 }
+    let final_w = std.f32.max(content_w + padding * 2.0, title_w + padding * 2.0)
+    let final_h = content_h + padding * 2.0 + title_off
+    let dx = (final_w - content_w) * 0.5 - min_x
+    let dy = padding + title_off - min_y
+
+    for f in mut fills {
+        f.x = f.x + dx
+        f.y = f.y + dy
+    }
+    for t in mut tris {
+        t.a.x = t.a.x + dx; t.a.y = t.a.y + dy
+        t.b.x = t.b.x + dx; t.b.y = t.b.y + dy
+        t.c.x = t.c.x + dx; t.c.y = t.c.y + dy
+    }
+    for s in mut strokes {
+        s.p0.x = s.p0.x + dx; s.p0.y = s.p0.y + dy
+        if s.kind is .Line {
+            s.p1.x = s.p1.x + dx; s.p1.y = s.p1.y + dy
+        } else if s.kind is .QuadBezier {
+            s.ctrl.x = s.ctrl.x + dx; s.ctrl.y = s.ctrl.y + dy
+            s.p1.x = s.p1.x + dx; s.p1.y = s.p1.y + dy
+        }
+    }
+    for lbl in mut labels {
+        lbl.x = lbl.x + dx
+        lbl.y = lbl.y + dy
+    }
+    if !title_str.is_empty() {
+        labels.push(MmdLabel {
+            text: move title_str
+            x: padding
+            y: padding
+            w: final_w - padding * 2.0
+            h: title_h
+            size_pt: title_font_pt
+            weight: 600u16
+            align: .Center
+            color: th.node_text
+            role: .NodeText
+        })
+    }
+
+    let n_nodes = g.nodes.len()
+    let out_nodes = Vec.with_capacity<MmdNodeGeom>(n_nodes)
+    for ni in 0u64..n_nodes {
+        let nr = node_rects[ni]
+        out_nodes.push(MmdNodeGeom {
+            key: g.nodes[ni].key.clone()
+            shape: g.nodes[ni].shape
+            rect: MmdRect.new(nr.x + dx, nr.y + dy, nr.w, nr.h)
+            subgraph: node_sub[ni]
+        })
+    }
+    let n_subs = g.subgraphs.len()
+    let out_subs = Vec.with_capacity<MmdSubGeom>(n_subs)
+    for si in 0u64..n_subs {
+        let sr = sub_rects[si]
+        out_subs.push(MmdSubGeom {
+            key: g.subgraphs[si].key.clone()
+            title: g.subgraphs[si].title.clone()
+            parent: sub_parent[si]
+            rect: MmdRect.new(sr.x + dx, sr.y + dy, sr.w, sr.h)
+        })
+    }
+
+    MmdScene {
+        width: final_w
+        height: final_h
+        fills: move fills
+        tris: move tris
+        strokes: move strokes
+        labels: move labels
+        nodes: move out_nodes
+        subgraphs: move out_subs
+    }
+}
+
+// --- Stage 1: Measure nodes, edge labels, self-loop space & subgraph hierarchy ---
+
+@overflow(wrap)
+priv fn measure_graph(g: MmdGraph, horiz: bool) -> MmdGraphMetrics {
+    let n_nodes = g.nodes.len()
+    let n_subs = g.subgraphs.len()
+    let n_edges = g.edges.len()
+    let node_font_pt: f32 = 13.0
+    let edge_font_pt: f32 = 11.5
+    let sub_font_pt: f32 = 12.5
+    let base_wrap: f32 = if horiz { 134.0 } else { 156.0 }
+
+    let node_text = Vec.with_capacity<MmdMeasuredText>(n_nodes)
+    let node_w = Vec.with_capacity<f32>(n_nodes)
+    let node_h = Vec.with_capacity<f32>(n_nodes)
+    let node_sub = Vec.with_capacity<Option<u64>>(n_nodes)
+    for i in 0u64..n_nodes {
+        let nd = g.nodes[i]
+        let ww = mmd_wrap_width_for_shape(nd.shape, base_wrap)
+        let mt = mmd_wrap_text(nd.label, node_font_pt, 500u16, ww)
+        let (nw, nh) = mmd_node_size(nd.shape, mt.w, mt.h)
+        node_text.push(move mt)
+        node_w.push(nw)
+        node_h.push(nh)
+        node_sub.push(nd.subgraph)
+    }
+
+    let edge_text = Vec.with_capacity<MmdMeasuredText>(n_edges)
+    let node_loop_extra = Vec.filled<f32>(n_nodes, 0.0f32)
+    let node_loop_cnt = Vec.filled<u32>(n_nodes, 0u32)
+    for ei in 0u64..n_edges {
+        let e = g.edges[ei]
+        let mt = if !e.label.is_empty() {
+            mmd_wrap_text(e.label, edge_font_pt, 500u16, 150.0)
+        } else {
+            MmdMeasuredText { lines: Vec.new<str>(), w: 0.0, h: 0.0, line_h: mmd_line_height(edge_font_pt) }
+        }
+        if !(e.line is .Invisible) && e.from_sub is .None && e.to_sub is .None && e.from == e.to && e.from < n_nodes {
+            let u = e.from
+            let k = node_loop_cnt[u]
+            node_loop_cnt[u] = k + 1u32
+            let loop_w: f32 = 34.0 + k.to_f32() * 16.0
+            let need = loop_w + (if mt.w > 0.0 { mt.w + 26.0 } else { 12.0 })
+            if need > node_loop_extra[u] { node_loop_extra[u] = need }
+        }
+        edge_text.push(move mt)
+    }
+
+    let sub_parent = Vec.with_capacity<Option<u64>>(n_subs)
+    let sub_title_w = Vec.with_capacity<f32>(n_subs)
+    let sub_title_h = Vec.with_capacity<f32>(n_subs)
+    for si in 0u64..n_subs {
+        let sg = g.subgraphs[si]
+        sub_parent.push(sg.parent)
+        let tw = if sg.title.is_empty() { 0.0 } else { mmd_measure_line(sg.title, sub_font_pt, 600u16) }
+        let title_h = if sg.title.is_empty() { 0.0 } else { mmd_line_height(sub_font_pt) }
+        sub_title_w.push(tw)
+        sub_title_h.push(title_h)
+    }
+    let (sub_enter, sub_exit, sub_depth, sub_order) = mmd_sub_ancestors(n_subs, sub_parent.view_of())
+
+    MmdGraphMetrics {
+        node_text: move node_text
+        node_w: move node_w
+        node_h: move node_h
+        node_sub: move node_sub
+        edge_text: move edge_text
+        node_loop_extra: move node_loop_extra
+        sub_parent: move sub_parent
+        sub_title_w: move sub_title_w
+        sub_title_h: move sub_title_h
+        sub_enter: move sub_enter
+        sub_exit: move sub_exit
+        sub_depth: move sub_depth
+        sub_order: move sub_order
+    }
+}
+
+// --- Stage 2: Cycle breaking, compound ranking, virtual nodes & crossing minimization ---
+
+@overflow(wrap)
+priv fn build_virtual_graph(g: MmdGraph, m: MmdGraphMetrics, horiz: bool) -> MmdVirtualGraph {
+    let n_nodes = g.nodes.len()
+    let n_subs = g.subgraphs.len()
+    let n_edges = g.edges.len()
+
+    let e_active = Vec.filled<bool>(n_edges, false)
+    let e_self = Vec.filled<bool>(n_edges, false)
+    for ei in 0u64..n_edges {
+        let e = g.edges[ei]
+        if e.from_sub is .None && e.to_sub is .None {
+            if e.from < n_nodes && e.to < n_nodes {
+                if e.from == e.to {
+                    e_self[ei] = true
+                } else {
+                    e_active[ei] = true
+                }
+            }
+        } else {
+            e_active[ei] = true
+        }
+    }
+    let reversed = mmd_break_cycles(n_nodes, g.edges.view_of(), e_active.view_of())
+    let (ranks, max_rank) = mmd_assign_compound_ranks(
+        n_nodes, n_subs, m.node_sub.view_of(), m.sub_parent.view_of(),
+        m.sub_enter.view_of(), m.sub_exit.view_of(),
+        g.edges.view_of(), e_active.view_of(), reversed.view_of(),
+    )
+
+    // Ensure every active node-to-node edge strictly progresses in rank (mark any flipped/same-rank).
+    for ei in 0u64..n_edges {
+        if !e_active[ei] || e_self[ei] { continue }
+        let e = g.edges[ei]
+        if e.from_sub is .Some(_) || e.to_sub is .Some(_) { continue }
+        let u = if reversed[ei] { e.to } else { e.from }
+        let v = if reversed[ei] { e.from } else { e.to }
+        if ranks[u] > ranks[v] {
+            reversed[ei] = !reversed[ei]
+        }
+    }
+
+    // Compute subgraph rank spans `[s_min_r, s_max_r]`.
+    let s_has_r = Vec.filled<bool>(n_subs, false)
+    let s_min_r = Vec.filled<u32>(n_subs, std.u32.MAX)
+    let s_max_r = Vec.filled<u32>(n_subs, 0u32)
+    for ni in 0u64..n_nodes {
+        if m.node_sub[ni] is .Some(si) && si < n_subs {
+            let r = ranks[ni]
+            if !s_has_r[si] || r < s_min_r[si] { s_min_r[si] = r }
+            if !s_has_r[si] || r > s_max_r[si] { s_max_r[si] = r }
+            s_has_r[si] = true
+        }
+    }
+    let oi_sr = m.sub_order.len()
+    while oi_sr > 0u64 {
+        oi_sr = oi_sr - 1u64
+        let si = m.sub_order[oi_sr]
+        if !s_has_r[si] { continue }
+        if m.sub_parent[si] is .Some(pi) && pi < n_subs {
+            if !s_has_r[pi] || s_min_r[si] < s_min_r[pi] { s_min_r[pi] = s_min_r[si] }
+            if !s_has_r[pi] || s_max_r[si] > s_max_r[pi] { s_max_r[pi] = s_max_r[si] }
+            s_has_r[pi] = true
+        }
+    }
+
+    // Build virtual nodes: real nodes + dummy channel nodes for forward multi-rank edges.
+    let vnodes = Vec.with_capacity<MmdVNode>(n_nodes * 2u64)
+    for i in 0u64..n_nodes {
+        let extra = if horiz { 0.0 } else { m.node_loop_extra[i] }
+        let nw = m.node_w[i] + extra
+        let nh = m.node_h[i]
+        vnodes.push(MmdVNode {
+            real_idx: .Some(i)
+            edge_idx: 0u64
+            along: if horiz { nh } else { nw }
+            box_center: if horiz { nh * 0.5 } else { m.node_w[i] * 0.5 }
+            across: if horiz { nw } else { nh }
+            rank: ranks[i]
+            sub: m.node_sub[i]
+            cluster_key: 0u32
+        })
+    }
+
+    let edge_dummies = Vec.with_capacity<Vec<u64>>(n_edges)
+    let dummies_used: u64 = 0u64
+    for ei in 0u64..n_edges {
+        let e = g.edges[ei]
+        if !e_active[ei] || e_self[ei] || reversed[ei] || e.from_sub is .Some(_) || e.to_sub is .Some(_) {
+            edge_dummies.push(Vec.new<u64>())
+            continue
+        }
+        let ru = ranks[e.from]
+        let rv = ranks[e.to]
+        if rv <= ru + 1u32 || dummies_used > 1200u64 {
+            edge_dummies.push(Vec.new<u64>())
+            continue
+        }
+        let span = (rv - ru - 1u32).to_u64()
+        let ds = Vec.with_capacity<u64>(span)
+        let u_sub = m.node_sub[e.from]
+        let v_sub = m.node_sub[e.to]
+        for k in 0u64..span {
+            let dr = ru + 1u32 + k.to_u32()
+            let dsub: Option<u64> = if u_sub is .Some(su) && s_has_r[su] && dr <= s_max_r[su] {
+                .Some(su)
+            } else if v_sub is .Some(sv) && s_has_r[sv] && dr >= s_min_r[sv] {
+                .Some(sv)
+            } else {
+                .None
+            }
+            let vid = vnodes.len()
+            vnodes.push(MmdVNode {
+                real_idx: .None
+                edge_idx: ei
+                along: 14.0
+                box_center: 7.0
+                across: 4.0
+                rank: dr
+                sub: dsub
+                cluster_key: 0u32
+            })
+            ds.push(vid)
+            dummies_used = dummies_used + 1u64
+        }
+        edge_dummies.push(move ds)
+    }
+
+    let num_layers = max_rank.to_u64() + 1u64
+    let n_vn = vnodes.len()
+    let has_subs = n_subs > 0u64
+    if has_subs {
+        let outside_key = n_subs.to_u32() + 2u32
+        for vi in 0u64..n_vn {
+            if vnodes[vi].sub is .Some(si) && si < n_subs {
+                vnodes[vi].cluster_key = m.sub_enter[si] + 1u32
+            } else {
+                vnodes[vi].cluster_key = outside_key
+            }
+        }
+    }
+
+    let layers = Vec.with_capacity<Vec<u64>>(num_layers)
+    for _ in 0u64..num_layers { layers.push(Vec.new<u64>()) }
+    for vi in 0u64..n_vn {
+        layers[vnodes[vi].rank.to_u64()].push(vi)
+    }
+
+    // Build flat CSR virtual-node adjacency for crossing minimization & alignment.
+    let next_cnt = Vec.filled<u32>(n_vn, 0u32)
+    let prev_cnt = Vec.filled<u32>(n_vn, 0u32)
+    let total_ve: u64 = 0u64
+    for ei in 0u64..n_edges {
+        if !e_active[ei] || e_self[ei] || reversed[ei] { continue }
+        let e = g.edges[ei]
+        if e.from_sub is .Some(_) || e.to_sub is .Some(_) { continue }
+        let u = e.from
+        let v = e.to
+        if ranks[v] <= ranks[u] { continue }
+        let prev = u
+        let ds = edge_dummies[ei].view_of()
+        for k in 0u64..ds.len() {
+            let d = ds[k]
+            next_cnt[prev] = next_cnt[prev] + 1u32
+            prev_cnt[d] = prev_cnt[d] + 1u32
+            total_ve = total_ve + 1u64
+            prev = d
+        }
+        next_cnt[prev] = next_cnt[prev] + 1u32
+        prev_cnt[v] = prev_cnt[v] + 1u32
+        total_ve = total_ve + 1u64
+    }
+    let next_off = Vec.with_capacity<u32>(n_vn + 1u64)
+    let prev_off = Vec.with_capacity<u32>(n_vn + 1u64)
+    let n_acc: u32 = 0u32
+    let p_acc: u32 = 0u32
+    for vi in 0u64..n_vn {
+        next_off.push(n_acc)
+        prev_off.push(p_acc)
+        n_acc = n_acc + next_cnt[vi]
+        p_acc = p_acc + prev_cnt[vi]
+        next_cnt[vi] = 0u32
+        prev_cnt[vi] = 0u32
+    }
+    next_off.push(n_acc)
+    prev_off.push(p_acc)
+    let next_adj = Vec.filled<u64>(total_ve, 0u64)
+    let prev_adj = Vec.filled<u64>(total_ve, 0u64)
+    for ei in 0u64..n_edges {
+        if !e_active[ei] || e_self[ei] || reversed[ei] { continue }
+        let e = g.edges[ei]
+        if e.from_sub is .Some(_) || e.to_sub is .Some(_) { continue }
+        let u = e.from
+        let v = e.to
+        if ranks[v] <= ranks[u] { continue }
+        let prev = u
+        let ds = edge_dummies[ei].view_of()
+        for k in 0u64..ds.len() {
+            let d = ds[k]
+            next_adj[(next_off[prev] + next_cnt[prev]).to_u64()] = d
+            next_cnt[prev] = next_cnt[prev] + 1u32
+            prev_adj[(prev_off[d] + prev_cnt[d]).to_u64()] = prev
+            prev_cnt[d] = prev_cnt[d] + 1u32
+            prev = d
+        }
+        next_adj[(next_off[prev] + next_cnt[prev]).to_u64()] = v
+        next_cnt[prev] = next_cnt[prev] + 1u32
+        prev_adj[(prev_off[v] + prev_cnt[v]).to_u64()] = prev
+        prev_cnt[v] = prev_cnt[v] + 1u32
+    }
+
+    // Crossing minimization (barycenter sweeps + O(E log V) Fenwick BIT crossing count).
+    let pos = Vec.filled<u32>(n_vn, 0u32)
+    let max_layer_w: u64 = 0u64
+    for r in 0u64..num_layers {
+        let len_r = layers[r].len()
+        if len_r > max_layer_w { max_layer_w = len_r }
+        for k in 0u64..len_r { pos[layers[r][k]] = k.to_u32() }
+    }
+    let bc_keys = Vec.with_capacity<f32>(max_layer_w)
+    let bc_ckeys = Vec.with_capacity<u32>(max_layer_w)
+    let cross_bit = Vec.filled<u32>(max_layer_w + 1u64, 0u32)
+    if has_subs {
+        for r in 0u64..num_layers {
+            if mmd_barycenter_sort_layer(mut layers[r], prev_off.view_of(), prev_adj.view_of(), pos.view_of(), vnodes.view_of(), true, mut bc_keys, mut bc_ckeys) {
+                for k in 0u64..layers[r].len() { pos[layers[r][k]] = k.to_u32() }
+            }
+        }
+    }
+    let best_cross = mmd_count_crossings(layers.view_of(), next_off.view_of(), next_adj.view_of(), pos.view_of(), mut cross_bit)
+    if best_cross > 0u64 && num_layers > 1u64 {
+        let best_layers = layers.clone()
+        for sw in 0u64..12u64 {
+            let changed = false
+            if (sw % 2u64) == 0u64 {
+                for r in 1u64..num_layers {
+                    if mmd_barycenter_sort_layer(mut layers[r], prev_off.view_of(), prev_adj.view_of(), pos.view_of(), vnodes.view_of(), has_subs, mut bc_keys, mut bc_ckeys) {
+                        for k in 0u64..layers[r].len() { pos[layers[r][k]] = k.to_u32() }
+                        changed = true
+                    }
+                }
+            } else {
+                let r = num_layers - 1u64
+                while r > 0u64 {
+                    r = r - 1u64
+                    if mmd_barycenter_sort_layer(mut layers[r], next_off.view_of(), next_adj.view_of(), pos.view_of(), vnodes.view_of(), has_subs, mut bc_keys, mut bc_ckeys) {
+                        for k in 0u64..layers[r].len() { pos[layers[r][k]] = k.to_u32() }
+                        changed = true
+                    }
+                }
+            }
+            if !changed { break }
+            let c = mmd_count_crossings(layers.view_of(), next_off.view_of(), next_adj.view_of(), pos.view_of(), mut cross_bit)
+            if c < best_cross {
+                best_cross = c
+                best_layers = layers.clone()
+                if best_cross == 0u64 { break }
+            }
+        }
+        layers = move best_layers
+        for r in 0u64..num_layers {
+            for k in 0u64..layers[r].len() { pos[layers[r][k]] = k.to_u32() }
+        }
+    }
+
+    MmdVirtualGraph {
+        e_active: move e_active
+        e_self: move e_self
+        reversed: move reversed
+        ranks: move ranks
+        num_layers
+        max_layer_w
+        s_has_r: move s_has_r
+        s_min_r: move s_min_r
+        s_max_r: move s_max_r
+        vnodes: move vnodes
+        edge_dummies: move edge_dummies
+        layers: move layers
+        pos: move pos
+        next_off: move next_off
+        next_adj: move next_adj
+        prev_off: move prev_off
+        prev_adj: move prev_adj
+    }
+}
+
+// --- Stage 3: Along-rank PAV, 2D subgraph separation, across-rank spacing & 2D mapping ---
+
+@overflow(wrap)
+priv fn assign_coordinates(
+    g: MmdGraph,
+    m: MmdGraphMetrics,
+    vg: MmdVirtualGraph,
+    horiz: bool,
+    flip_across: bool,
+) -> MmdCoords {
+    let n_nodes = g.nodes.len()
+    let n_subs = g.subgraphs.len()
+    let n_edges = g.edges.len()
+    let n_vn = vg.vnodes.len()
+    let num_layers = vg.num_layers
+    let has_subs = n_subs > 0u64
+
+    let node_gap: f32 = if horiz { 28.0 } else { 34.0 }
+    let dummy_gap: f32 = 12.0
+    let sub_pad_x: f32 = 22.0
+    let sub_pad_top: f32 = 48.0
+    let sub_pad_bot: f32 = 18.0
+    let cluster_sep: f32 = 30.0
+
+    let vx = Vec.filled<f32>(n_vn, 0.0f32)
+    let gaps = Vec.with_capacity<Vec<f32>>(num_layers)
+    for r in 0u64..num_layers {
+        let lr = vg.layers[r].view_of()
+        let len_r = lr.len()
+        let rg = Vec.with_capacity<f32>(len_r)
+        for k in 0u64..len_r {
+            let vn = lr[k]
+            if k == 0u64 {
+                rg.push(0.0)
+                vx[vn] = 0.0
+            } else {
+                let pvn = lr[k - 1u64]
+                let a_solid = vg.vnodes[pvn].real_idx is .Some(_)
+                let b_solid = vg.vnodes[vn].real_idx is .Some(_)
+                let base_g = if a_solid && b_solid {
+                    node_gap
+                } else if !a_solid && !b_solid {
+                    dummy_gap
+                } else {
+                    20.0
+                }
+                let diff_sub = vg.vnodes[pvn].sub != vg.vnodes[vn].sub
+                let extra_sub = if diff_sub { sub_pad_x + 14.0 } else { 0.0 }
+                let g_val = base_g + extra_sub
+                rg.push(g_val)
+                vx[vn] = vx[pvn] + vg.vnodes[pvn].along + g_val
+            }
+        }
+        gaps.push(move rg)
+    }
+
+    let pav_prefix = Vec.with_capacity<f64>(vg.max_layer_w)
+    let pav_blocks = Vec.with_capacity<MmdPavBlk>(vg.max_layer_w)
+    for sw in 0u64..10u64 {
+        if (sw % 2u64) == 0u64 {
+            for r in 0u64..num_layers {
+                mmd_pav_align_layer(vg.layers[r].view_of(), gaps[r].view_of(), vg.vnodes.view_of(), vg.prev_off.view_of(), vg.prev_adj.view_of(), mut vx, mut pav_prefix, mut pav_blocks)
+            }
+        } else {
+            let r = num_layers
+            while r > 0u64 {
+                r = r - 1u64
+                mmd_pav_align_layer(vg.layers[r].view_of(), gaps[r].view_of(), vg.vnodes.view_of(), vg.next_off.view_of(), vg.next_adj.view_of(), mut vx, mut pav_prefix, mut pav_blocks)
+            }
+        }
+    }
+
+    if has_subs {
+        mmd_separate_subgraphs(
+            n_subs, n_vn, num_layers, horiz,
+            sub_pad_x, sub_pad_top, sub_pad_bot, cluster_sep,
+            m.sub_parent.view_of(), m.sub_enter.view_of(), m.sub_exit.view_of(), m.sub_order.view_of(),
+            m.sub_title_w.view_of(), vg.s_has_r.view_of(), vg.s_min_r.view_of(), vg.s_max_r.view_of(),
+            vg.vnodes.view_of(), vg.layers.view_of(), gaps.view_of(), mut vx,
+        )
+    }
+
+    // Final monotonic clamp on every layer.
+    for r in 0u64..num_layers {
+        let lr = vg.layers[r].view_of()
+        let gr = gaps[r].view_of()
+        for k in 1u64..lr.len() {
+            let pvn = lr[k - 1u64]
+            let vn = lr[k]
+            let min_x = vx[pvn] + vg.vnodes[pvn].along + gr[k]
+            if vx[vn] < min_x { vx[vn] = min_x }
+        }
+    }
+
+    // Straighten multi-rank dummy chains whenever a shared vertical/horizontal line fits cleanly.
+    for ei in 0u64..n_edges {
+        let ds = vg.edge_dummies[ei].view_of()
+        if ds.len() < 2u64 { continue }
+        let safe_lo: f32 = -1e9
+        let safe_hi: f32 = 1e9
+        let avg_x: f32 = 0.0
+        for k in 0u64..ds.len() {
+            let d = ds[k]
+            let dr = vg.vnodes[d].rank.to_u64()
+            let dp = vg.pos[d].to_u64()
+            let cur_x = vx[d]
+            avg_x = avg_x + cur_x
+            if dp > 0u64 {
+                let prev_vn = vg.layers[dr][dp - 1u64]
+                let lb = vx[prev_vn] + vg.vnodes[prev_vn].along + gaps[dr][dp]
+                if lb > safe_lo { safe_lo = lb }
+            }
+            if dp + 1u64 < vg.layers[dr].len() {
+                let next_vn = vg.layers[dr][dp + 1u64]
+                let ub = vx[next_vn] - gaps[dr][dp + 1u64] - vg.vnodes[d].along
+                if ub < safe_hi { safe_hi = ub }
+            }
+        }
+        if safe_lo <= safe_hi {
+            let target_x = std.f32.clamp(avg_x / ds.len().to_f32(), safe_lo, safe_hi)
+            for k in 0u64..ds.len() {
+                vx[ds[k]] = target_x
+            }
+        }
+    }
+
+    // Across-rank coordinate assignment (reserving subgraph headers, borders, labels & bus lanes).
+    let rank_h = Vec.filled<f32>(num_layers, 1.0f32)
+    for r in 0u64..num_layers {
+        let lr = vg.layers[r].view_of()
+        for k in 0u64..lr.len() {
+            let h = vg.vnodes[lr[k]].across
+            if h > rank_h[r] { rank_h[r] = h }
+        }
+    }
+    let base_rank_gap: f32 = if horiz { 42.0 } else { 48.0 }
+    let gap_after = Vec.filled<f32>(num_layers, base_rank_gap)
+
+    for ei in 0u64..n_edges {
+        if !vg.e_active[ei] || vg.e_self[ei] || vg.reversed[ei] || m.edge_text[ei].lines.is_empty() { continue }
+        let e = g.edges[ei]
+        if e.from_sub is .Some(_) || e.to_sub is .Some(_) { continue }
+        let ru = vg.ranks[e.from]
+        let rv = vg.ranks[e.to]
+        if rv == ru + 1u32 {
+            let l_span = if horiz { m.edge_text[ei].w + 22.0 } else { m.edge_text[ei].h + 36.0 }
+            let want = l_span + 16.0
+            if want > gap_after[ru.to_u64()] { gap_after[ru.to_u64()] = want }
+        }
+    }
+
+    let sub_exit_pad = Vec.filled<f32>(num_layers, 0.0f32)
+    let sub_enter_pad = Vec.filled<f32>(num_layers, 0.0f32)
+    if has_subs {
+        let step_enter = if horiz { sub_pad_x + 4.0 } else { sub_pad_top + 4.0 }
+        let step_exit = if horiz { sub_pad_x + 4.0 } else { sub_pad_bot + 4.0 }
+        for si in 0u64..n_subs {
+            if !vg.s_has_r[si] { continue }
+            let d = m.sub_depth[si].to_f32()
+            if vg.s_min_r[si] > 0u32 {
+                let rp = (vg.s_min_r[si] - 1u32).to_u64()
+                let ep = step_enter * d
+                if ep > sub_enter_pad[rp] { sub_enter_pad[rp] = ep }
+            }
+            let re = vg.s_max_r[si].to_u64()
+            if re + 1u64 < num_layers {
+                let xp = step_exit * d
+                if xp > sub_exit_pad[re] { sub_exit_pad[re] = xp }
+            }
+        }
+        for r in 0u64..num_layers {
+            let need = base_rank_gap + sub_exit_pad[r] + sub_enter_pad[r]
+            if need > gap_after[r] { gap_after[r] = need }
+        }
+    }
+
+    let gap_cross_est = Vec.filled<u32>(num_layers, 0u32)
+    for ei in 0u64..n_edges {
+        if !vg.e_active[ei] || vg.e_self[ei] || vg.reversed[ei] { continue }
+        let e = g.edges[ei]
+        if e.from_sub is .Some(_) || e.to_sub is .Some(_) { continue }
+        let ru = vg.ranks[e.from]
+        let rv = vg.ranks[e.to]
+        if rv <= ru { continue }
+        let d_len = vg.edge_dummies[ei].len()
+        if d_len == 0u64 {
+            let ux = vx[e.from] + vg.vnodes[e.from].along * 0.5
+            let vx_p = vx[e.to] + vg.vnodes[e.to].along * 0.5
+            if std.f32.abs(ux - vx_p) > 4.0 {
+                gap_cross_est[ru.to_u64()] = gap_cross_est[ru.to_u64()] + 1u32
+            }
+        } else {
+            let last_r = (rv - 1u32).to_u64()
+            gap_cross_est[last_r] = gap_cross_est[last_r] + 1u32
+        }
+    }
+    for r in 0u64..num_layers {
+        if gap_cross_est[r] > 2u32 {
+            let extra = (gap_cross_est[r] - 2u32).to_f32() * 9.0
+            gap_after[r] = gap_after[r] + std.f32.min(extra, 36.0)
+        }
+    }
+
+    let rank_y = Vec.filled<f32>(num_layers, 0.0f32)
+    for r in 1u64..num_layers {
+        rank_y[r] = rank_y[r - 1u64] + rank_h[r - 1u64] + gap_after[r - 1u64]
+    }
+    let total_across = rank_y[num_layers - 1u64] + rank_h[num_layers - 1u64]
+
+    let vy = Vec.filled<f32>(n_vn, 0.0f32)
+    for vi in 0u64..n_vn {
+        let r = vg.vnodes[vi].rank.to_u64()
+        vy[vi] = rank_y[r] + (rank_h[r] - vg.vnodes[vi].across) * 0.5
+    }
+
+    let node_rects = Vec.with_capacity<MmdRect>(n_nodes)
+    for i in 0u64..n_nodes {
+        let nw = m.node_w[i]
+        let nh = m.node_h[i]
+        let ax = vx[i]
+        let ay = vy[i]
+        let rect = if !horiz {
+            let fy = if flip_across { total_across - (ay + nh) } else { ay }
+            MmdRect.new(ax, fy, nw, nh)
+        } else {
+            let fx = if flip_across { total_across - (ay + nw) } else { ay }
+            MmdRect.new(fx, ax, nw, nh)
+        }
+        node_rects.push(rect)
+    }
+
+    let sub_rects = Vec.filled<MmdRect>(n_subs, MmdRect {})
+    let sub_title_rects = Vec.filled<MmdRect>(n_subs, MmdRect {})
+    if has_subs {
+        let s_has = Vec.filled<bool>(n_subs, false)
+        let s_x0 = Vec.filled<f32>(n_subs, 0.0f32)
+        let s_y0 = Vec.filled<f32>(n_subs, 0.0f32)
+        let s_x1 = Vec.filled<f32>(n_subs, 0.0f32)
+        let s_y1 = Vec.filled<f32>(n_subs, 0.0f32)
+        for ni in 0u64..n_nodes {
+            if m.node_sub[ni] is .Some(si) && si < n_subs {
+                let nr = node_rects[ni]
+                let rr = nr.right() + m.node_loop_extra[ni]
+                if !s_has[si] {
+                    s_x0[si] = nr.x; s_y0[si] = nr.y; s_x1[si] = rr; s_y1[si] = nr.bottom()
+                    s_has[si] = true
+                } else {
+                    s_x0[si] = std.f32.min(s_x0[si], nr.x)
+                    s_y0[si] = std.f32.min(s_y0[si], nr.y)
+                    s_x1[si] = std.f32.max(s_x1[si], rr)
+                    s_y1[si] = std.f32.max(s_y1[si], nr.bottom())
+                }
+            }
+        }
+        for vi in n_nodes..n_vn {
+            if vg.vnodes[vi].sub is .Some(si) && si < n_subs && s_has[si] {
+                let cx = if !horiz { vx[vi] + vg.vnodes[vi].along * 0.5 } else { if flip_across { total_across - (vy[vi] + vg.vnodes[vi].across * 0.5) } else { vy[vi] + vg.vnodes[vi].across * 0.5 } }
+                let cy = if !horiz { if flip_across { total_across - (vy[vi] + vg.vnodes[vi].across * 0.5) } else { vy[vi] + vg.vnodes[vi].across * 0.5 } } else { vx[vi] + vg.vnodes[vi].along * 0.5 }
+                if !horiz {
+                    s_x0[si] = std.f32.min(s_x0[si], cx - 6.0)
+                    s_x1[si] = std.f32.max(s_x1[si], cx + 6.0)
+                } else {
+                    s_y0[si] = std.f32.min(s_y0[si], cy - 6.0)
+                    s_y1[si] = std.f32.max(s_y1[si], cy + 6.0)
+                }
+            }
+        }
+        let oi = m.sub_order.len()
+        while oi > 0u64 {
+            oi = oi - 1u64
+            let si = m.sub_order[oi]
+            let has_title = !g.subgraphs[si].title.is_empty()
+            let top_p = if has_title { sub_pad_top } else { 18.0 }
+            let box_r = if s_has[si] {
+                let x0 = s_x0[si] - sub_pad_x
+                let y0 = s_y0[si] - top_p
+                let w_raw = (s_x1[si] + sub_pad_x) - x0
+                let min_w = m.sub_title_w[si] + 36.0
+                let w = std.f32.max(w_raw, min_w)
+                let x_adj = x0 - (w - w_raw) * 0.5
+                let h = (s_y1[si] + sub_pad_bot) - y0
+                MmdRect.new(x_adj, y0, w, h)
+            } else {
+                MmdRect.new(0.0, 0.0, std.f32.max(100.0, m.sub_title_w[si] + 36.0), top_p + sub_pad_bot + 24.0)
+            }
+            sub_rects[si] = box_r
+            if has_title {
+                let tw = m.sub_title_w[si]
+                let th_l = m.sub_title_h[si]
+                sub_title_rects[si] = MmdRect.new(box_r.cx() - tw * 0.5, box_r.y + 8.0, tw, th_l)
+            }
+            if m.sub_parent[si] is .Some(pi) && pi < n_subs {
+                if !s_has[pi] {
+                    s_x0[pi] = box_r.x; s_y0[pi] = box_r.y; s_x1[pi] = box_r.right(); s_y1[pi] = box_r.bottom()
+                    s_has[pi] = true
+                } else {
+                    s_x0[pi] = std.f32.min(s_x0[pi], box_r.x)
+                    s_y0[pi] = std.f32.min(s_y0[pi], box_r.y)
+                    s_x1[pi] = std.f32.max(s_x1[pi], box_r.right())
+                    s_y1[pi] = std.f32.max(s_y1[pi], box_r.bottom())
+                }
+            }
+        }
+    }
+
+    let dummy_coords = Vec.with_capacity<Vec<MmdPt>>(n_edges)
+    for ei in 0u64..n_edges {
+        let ds = vg.edge_dummies[ei].view_of()
+        if ds.is_empty() {
+            dummy_coords.push(Vec.new<MmdPt>())
+        } else {
+            let pts = Vec.with_capacity<MmdPt>(ds.len())
+            for k in 0u64..ds.len() {
+                let d = ds[k]
+                let ca = vx[d] + vg.vnodes[d].along * 0.5
+                let cb = vy[d] + vg.vnodes[d].across * 0.5
+                let pt = if !horiz {
+                    MmdPt.new(ca, if flip_across { total_across - cb } else { cb })
+                } else {
+                    MmdPt.new(if flip_across { total_across - cb } else { cb }, ca)
+                }
+                pts.push(pt)
+            }
+            dummy_coords.push(move pts)
+        }
+    }
+
+    MmdCoords {
+        node_rects: move node_rects
+        sub_rects: move sub_rects
+        sub_title_rects: move sub_title_rects
+        dummy_coords: move dummy_coords
+        rank_y: move rank_y
+        rank_h: move rank_h
+        sub_exit_pad: move sub_exit_pad
+        sub_enter_pad: move sub_enter_pad
+        total_across
+        base_rank_gap
+    }
+}
+
+// --- Stage 4: Sorted departure/arrival ports & orthogonal bus lane planning ---
+
+@overflow(wrap)
+priv fn plan_ports_and_buses(
+    g: MmdGraph,
+    vg: MmdVirtualGraph,
+    c: MmdCoords,
+    horiz: bool,
+) -> MmdPortBusPlan {
+    let n_nodes = g.nodes.len()
+    let n_edges = g.edges.len()
+    let num_layers = vg.num_layers
+
+    let out_cnt = Vec.filled<u32>(n_nodes, 0u32)
+    let in_cnt = Vec.filled<u32>(n_nodes, 0u32)
+    let total_ports: u64 = 0u64
+    for ei in 0u64..n_edges {
+        let e = g.edges[ei]
+        if !vg.e_active[ei] || vg.e_self[ei] || vg.reversed[ei] || e.line is .Invisible { continue }
+        if e.from_sub is .Some(_) || e.to_sub is .Some(_) { continue }
+        if vg.ranks[e.to] <= vg.ranks[e.from] { continue }
+        out_cnt[e.from] = out_cnt[e.from] + 1u32
+        in_cnt[e.to] = in_cnt[e.to] + 1u32
+        total_ports = total_ports + 1u64
+    }
+    let out_off = Vec.with_capacity<u32>(n_nodes + 1u64)
+    let in_off = Vec.with_capacity<u32>(n_nodes + 1u64)
+    let o_acc: u32 = 0u32
+    let i_acc: u32 = 0u32
+    for ni in 0u64..n_nodes {
+        out_off.push(o_acc)
+        in_off.push(i_acc)
+        o_acc = o_acc + out_cnt[ni]
+        i_acc = i_acc + in_cnt[ni]
+        out_cnt[ni] = 0u32
+        in_cnt[ni] = 0u32
+    }
+    out_off.push(o_acc)
+    in_off.push(i_acc)
+    let z_port = MmdPortEntry { edge_idx: 0u64, other_coord: 0.0 }
+    let out_buf = Vec.filled<MmdPortEntry>(total_ports, z_port)
+    let in_buf = Vec.filled<MmdPortEntry>(total_ports, z_port)
+
+    for ei in 0u64..n_edges {
+        let e = g.edges[ei]
+        if !vg.e_active[ei] || vg.e_self[ei] || vg.reversed[ei] || e.line is .Invisible { continue }
+        if e.from_sub is .Some(_) || e.to_sub is .Some(_) { continue }
+        let u = e.from
+        let v = e.to
+        if vg.ranks[v] <= vg.ranks[u] { continue }
+        let dc = c.dummy_coords[ei].view_of()
+        let first_c = if !dc.is_empty() {
+            if horiz { dc[0u64].y } else { dc[0u64].x }
+        } else {
+            if horiz { c.node_rects[v].cy() } else { c.node_rects[v].cx() }
+        }
+        let last_c = if !dc.is_empty() {
+            let last_p = dc[dc.len() - 1u64]
+            if horiz { last_p.y } else { last_p.x }
+        } else {
+            if horiz { c.node_rects[u].cy() } else { c.node_rects[u].cx() }
+        }
+        out_buf[(out_off[u] + out_cnt[u]).to_u64()] = MmdPortEntry { edge_idx: ei, other_coord: first_c }
+        out_cnt[u] = out_cnt[u] + 1u32
+        in_buf[(in_off[v] + in_cnt[v]).to_u64()] = MmdPortEntry { edge_idx: ei, other_coord: last_c }
+        in_cnt[v] = in_cnt[v] + 1u32
+    }
+    let out_port_pos = Vec.filled<f32>(n_edges, 0.0f32)
+    let in_port_pos = Vec.filled<f32>(n_edges, 0.0f32)
+    for ni in 0u64..n_nodes {
+        let o_lo = out_off[ni].to_u64()
+        let o_hi = out_off[ni + 1u64].to_u64()
+        let oc = o_hi - o_lo
+        if oc > 0u64 {
+            mmd_sort_ports_range(mut out_buf, o_lo, o_hi)
+            let r = c.node_rects[ni]
+            let center = if horiz { r.cy() } else { r.cx() }
+            let span = if horiz { r.h } else { r.w }
+            let max_spread = if g.nodes[ni].shape is .Diamond { span * 0.24 } else { span * 0.64 }
+            let step = if oc > 1u64 { std.f32.min(16.0, max_spread / (oc - 1u64).to_f32()) } else { 0.0 }
+            let half = (oc - 1u64).to_f32() * 0.5
+            for k in 0u64..oc {
+                out_port_pos[out_buf[o_lo + k].edge_idx] = center + (k.to_f32() - half) * step
+            }
+        }
+        let i_lo = in_off[ni].to_u64()
+        let i_hi = in_off[ni + 1u64].to_u64()
+        let ic = i_hi - i_lo
+        if ic > 0u64 {
+            mmd_sort_ports_range(mut in_buf, i_lo, i_hi)
+            let r = c.node_rects[ni]
+            let center = if horiz { r.cy() } else { r.cx() }
+            let span = if horiz { r.h } else { r.w }
+            let max_spread = if g.nodes[ni].shape is .Diamond { span * 0.22 } else { span * 0.60 }
+            let step = if ic > 1u64 { std.f32.min(16.0, max_spread / (ic - 1u64).to_f32()) } else { 0.0 }
+            let half = (ic - 1u64).to_f32() * 0.5
+            for k in 0u64..ic {
+                in_port_pos[in_buf[i_lo + k].edge_idx] = center + (k.to_f32() - half) * step
+            }
+        }
+    }
+
+    // Snap near-aligned ports on adjacent-rank edges so straight spines never have tiny 3-6px wiggles.
+    for ei in 0u64..n_edges {
+        let e = g.edges[ei]
+        if !vg.e_active[ei] || vg.e_self[ei] || vg.reversed[ei] || e.line is .Invisible { continue }
+        if e.from_sub is .Some(_) || e.to_sub is .Some(_) { continue }
+        if !c.dummy_coords[ei].is_empty() || vg.ranks[e.to] <= vg.ranks[e.from] { continue }
+        let p0_c = out_port_pos[ei]
+        let pe_c = in_port_pos[ei]
+        if std.f32.abs(p0_c - pe_c) <= 8.0 {
+            let sr = c.node_rects[e.from]
+            let dr = c.node_rects[e.to]
+            let slo = (if horiz { sr.y } else { sr.x }) + 8.0
+            let shi = (if horiz { sr.bottom() } else { sr.right() }) - 8.0
+            let dlo = (if horiz { dr.y } else { dr.x }) + 8.0
+            let dhi = (if horiz { dr.bottom() } else { dr.right() }) - 8.0
+            let mid = (p0_c + pe_c) * 0.5
+            if out_cnt[e.from] == 1u32 && pe_c >= slo && pe_c <= shi {
+                out_port_pos[ei] = pe_c
+            } else if in_cnt[e.to] == 1u32 && p0_c >= dlo && p0_c <= dhi {
+                in_port_pos[ei] = p0_c
+            } else if mid >= slo && mid <= shi && mid >= dlo && mid <= dhi {
+                out_port_pos[ei] = mid
+                in_port_pos[ei] = mid
+            }
+        }
+    }
+
+    let bus_segs = Vec.new<MmdBusSeg>()
+    let edge_bus_first = Vec.filled<Option<u64>>(n_edges, Option<u64>.None)
+    let edge_bus_last = Vec.filled<Option<u64>>(n_edges, Option<u64>.None)
+    for ei in 0u64..n_edges {
+        let e = g.edges[ei]
+        if !vg.e_active[ei] || vg.e_self[ei] || vg.reversed[ei] || e.line is .Invisible { continue }
+        if e.from_sub is .Some(_) || e.to_sub is .Some(_) { continue }
+        let ru = vg.ranks[e.from]
+        let rv = vg.ranks[e.to]
+        if rv <= ru { continue }
+        let p0_c = out_port_pos[ei]
+        let pe_c = in_port_pos[ei]
+        let dc = c.dummy_coords[ei].view_of()
+        let d_len = dc.len()
+        if d_len == 0u64 {
+            if std.f32.abs(p0_c - pe_c) > 1.5 {
+                let idx = bus_segs.len()
+                bus_segs.push(MmdBusSeg {
+                    edge_idx: ei
+                    gap_idx: ru.to_u64()
+                    start_c: p0_c
+                    end_c: pe_c
+                    lo: std.f32.min(p0_c, pe_c)
+                    hi: std.f32.max(p0_c, pe_c)
+                    lane: 0u32
+                })
+                edge_bus_first[ei] = .Some(idx)
+            }
+        } else {
+            let dc0 = if horiz { dc[0u64].y } else { dc[0u64].x }
+            let dcl = if horiz { dc[d_len - 1u64].y } else { dc[d_len - 1u64].x }
+            if std.f32.abs(p0_c - dc0) > 1.5 {
+                let idx = bus_segs.len()
+                bus_segs.push(MmdBusSeg {
+                    edge_idx: ei
+                    gap_idx: ru.to_u64()
+                    start_c: p0_c
+                    end_c: dc0
+                    lo: std.f32.min(p0_c, dc0)
+                    hi: std.f32.max(p0_c, dc0)
+                    lane: 0u32
+                })
+                edge_bus_first[ei] = .Some(idx)
+            }
+            if std.f32.abs(dcl - pe_c) > 1.5 {
+                let idx = bus_segs.len()
+                bus_segs.push(MmdBusSeg {
+                    edge_idx: ei
+                    gap_idx: (rv - 1u32).to_u64()
+                    start_c: dcl
+                    end_c: pe_c
+                    lo: std.f32.min(dcl, pe_c)
+                    hi: std.f32.max(dcl, pe_c)
+                    lane: 0u32
+                })
+                edge_bus_last[ei] = .Some(idx)
+            }
+        }
+    }
+    let gap_lane_cnts = mmd_assign_gap_lanes(mut bus_segs, num_layers)
+
+    let gap_mid = Vec.with_capacity<f32>(num_layers)
+    let gap_step = Vec.with_capacity<f32>(num_layers)
+    let gap_half = Vec.with_capacity<f32>(num_layers)
+    for gi in 0u64..num_layers {
+        let cnt = gap_lane_cnts[gi].to_u64()
+        let raw_lo = c.rank_y[gi] + c.rank_h[gi] + c.sub_exit_pad[gi]
+        let raw_hi = if gi + 1u64 < num_layers {
+            c.rank_y[gi + 1u64] - c.sub_enter_pad[gi]
+        } else {
+            raw_lo + c.base_rank_gap
+        }
+        let corr_mid = (raw_lo + raw_hi) * 0.5
+        let corr_span = std.f32.max(6.0, (raw_hi - raw_lo) - 12.0)
+        gap_mid.push(corr_mid)
+        if cnt <= 1u64 {
+            gap_step.push(0.0)
+            gap_half.push(0.0)
+        } else {
+            gap_step.push(std.f32.min(9.5, corr_span / (cnt - 1u64).to_f32()))
+            gap_half.push((cnt - 1u64).to_f32() * 0.5)
+        }
+    }
+
+    MmdPortBusPlan {
+        out_port_pos: move out_port_pos
+        in_port_pos: move in_port_pos
+        bus_segs: move bus_segs
+        edge_bus_first: move edge_bus_first
+        edge_bus_last: move edge_bus_last
+        gap_mid: move gap_mid
+        gap_step: move gap_step
+        gap_half: move gap_half
+    }
+}
+
+// --- Stage 5: Two-pass concentric back-edge side channel planner ---
+
+@overflow(wrap)
+priv fn route_back_edges(
+    g: MmdGraph,
+    m: MmdGraphMetrics,
+    vg: MmdVirtualGraph,
+    c: MmdCoords,
+    horiz: bool,
+) -> MmdBackRoutePlan {
+    let n_nodes = g.nodes.len()
+    let n_subs = g.subgraphs.len()
+    let n_edges = g.edges.len()
+    let has_subs = n_subs > 0u64
+
+    let node_min_along: f32 = 0.0
+    let node_max_along: f32 = 0.0
+    let all_min_along: f32 = 0.0
+    let all_max_along: f32 = 0.0
+    for ni in 0u64..n_nodes {
+        let r = c.node_rects[ni]
+        let lo = if horiz { r.y } else { r.x }
+        let hi_pure = if horiz { r.bottom() } else { r.right() }
+        let hi = if horiz { r.bottom() } else { r.right() + m.node_loop_extra[ni] }
+        if ni == 0u64 || lo < node_min_along { node_min_along = lo }
+        if ni == 0u64 || hi_pure > node_max_along { node_max_along = hi_pure }
+        if ni == 0u64 || lo < all_min_along { all_min_along = lo }
+        if ni == 0u64 || hi > all_max_along { all_max_along = hi }
+    }
+    let pure_mid_c = (node_min_along + node_max_along) * 0.5
+
+    let back_is_back = Vec.filled<bool>(n_edges, false)
+    let left_backs = Vec.new<u64>()
+    let right_backs = Vec.new<u64>()
+    for ei in 0u64..n_edges {
+        let e = g.edges[ei]
+        if e.line is .Invisible || !vg.e_active[ei] || vg.e_self[ei] { continue }
+        if e.from_sub is .Some(_) || e.to_sub is .Some(_) { continue }
+        let u = e.from
+        let v = e.to
+        if !(vg.reversed[ei] || vg.ranks[v] <= vg.ranks[u]) { continue }
+        back_is_back[ei] = true
+        if horiz {
+            right_backs.push(ei)
+        } else {
+            let sr = c.node_rects[u]
+            let dr = c.node_rects[v]
+            let ru = vg.ranks[u]
+            let rv = vg.ranks[v]
+            let left_blk: u32 = 0u32
+            let right_blk: u32 = 0u32
+            for ni in 0u64..n_nodes {
+                if ni == u || ni == v { continue }
+                let nr = c.node_rects[ni]
+                if vg.ranks[ni] == ru {
+                    if nr.cx() < sr.cx() { left_blk = left_blk + 1u32 }
+                    if nr.cx() > sr.cx() { right_blk = right_blk + 1u32 }
+                }
+                if vg.ranks[ni] == rv {
+                    if nr.cx() < dr.cx() { left_blk = left_blk + 1u32 }
+                    if nr.cx() > dr.cx() { right_blk = right_blk + 1u32 }
+                }
+            }
+            let has_right_loop = m.node_loop_extra[u] > 1.0 || m.node_loop_extra[v] > 1.0
+            let edge_c = (sr.cx() + dr.cx()) * 0.5
+            let use_left = if left_blk < right_blk {
+                true
+            } else if right_blk < left_blk {
+                false
+            } else if has_right_loop {
+                true
+            } else if edge_c < pure_mid_c - 6.0 {
+                true
+            } else if edge_c > pure_mid_c + 6.0 {
+                false
+            } else {
+                left_backs.len() <= right_backs.len()
+            }
+            if use_left { left_backs.push(ei) } else { right_backs.push(ei) }
+        }
+    }
+
+    let has_backs = !left_backs.is_empty() || !right_backs.is_empty()
+    let back_polylines = Vec.new<Vec<MmdPt>>()
+    let back_pill_center = Vec.new<Option<MmdPt>>()
+    if !has_backs {
+        return MmdBackRoutePlan {
+            has_backs: false
+            back_is_back: move back_is_back
+            back_polylines: move back_polylines
+            back_pill_center: move back_pill_center
+        }
+    }
+
+    back_polylines = Vec.with_capacity<Vec<MmdPt>>(n_edges)
+    for _ in 0u64..n_edges { back_polylines.push(Vec.new<MmdPt>()) }
+    back_pill_center = Vec.filled<Option<MmdPt>>(n_edges, Option<MmdPt>.None)
+
+    mmd_sort_back_edges(mut left_backs, g.edges.view_of(), vg.ranks.view_of())
+    mmd_sort_back_edges(mut right_backs, g.edges.view_of(), vg.ranks.view_of())
+
+    for side in 0u64..2u64 {
+        let use_left = side == 0u64
+        let list = if use_left { left_backs.view_of() } else { right_backs.view_of() }
+        let len_side = list.len()
+        if len_side == 0u64 { continue }
+
+        let arr_tot = Vec.filled<u32>(n_nodes, 0u32)
+        let dep_tot = Vec.filled<u32>(n_nodes, 0u32)
+        for idx in 0u64..len_side {
+            let e = g.edges[list[idx]]
+            dep_tot[e.from] = dep_tot[e.from] + 1u32
+            arr_tot[e.to] = arr_tot[e.to] + 1u32
+        }
+        let arr_seen = Vec.filled<u32>(n_nodes, 0u32)
+        let dep_seen = Vec.filled<u32>(n_nodes, 0u32)
+        let placed_r_lo = Vec.new<u32>()
+        let placed_r_hi = Vec.new<u32>()
+        let placed_outer = Vec.new<f32>()
+
+        for idx in 0u64..len_side {
+            let ei = list[idx]
+            let e = g.edges[ei]
+            let u = e.from
+            let v = e.to
+            let sr = c.node_rects[u]
+            let dr = c.node_rects[v]
+            let r_lo = if vg.ranks[u] < vg.ranks[v] { vg.ranks[u] } else { vg.ranks[v] }
+            let r_hi = if vg.ranks[u] > vg.ranks[v] { vg.ranks[u] } else { vg.ranks[v] }
+
+            let span_lo: f32 = all_max_along
+            let span_hi: f32 = all_min_along
+            for ni in 0u64..n_nodes {
+                if vg.ranks[ni] >= r_lo && vg.ranks[ni] <= r_hi {
+                    let nr = c.node_rects[ni]
+                    let nlo = if horiz { nr.y } else { nr.x }
+                    let nhi = if horiz { nr.bottom() } else { nr.right() + m.node_loop_extra[ni] }
+                    if nlo < span_lo { span_lo = nlo }
+                    if nhi > span_hi { span_hi = nhi }
+                }
+            }
+            if has_subs {
+                for si in 0u64..n_subs {
+                    if !vg.s_has_r[si] { continue }
+                    if vg.s_max_r[si] >= r_lo && vg.s_min_r[si] <= r_hi {
+                        let sbox = c.sub_rects[si]
+                        let slo = if horiz { sbox.y } else { sbox.x }
+                        let shi = if horiz { sbox.bottom() } else { sbox.right() }
+                        if slo < span_lo { span_lo = slo }
+                        if shi > span_hi { span_hi = shi }
+                    }
+                }
+            }
+
+            let has_lbl = !m.edge_text[ei].lines.is_empty()
+            let pw = if has_lbl { m.edge_text[ei].w + 14.0 } else { 0.0 }
+            let ph = if has_lbl { m.edge_text[ei].h + 6.0 } else { 0.0 }
+
+            if !horiz {
+                let dep_k = dep_seen[u]
+                dep_seen[u] = dep_k + 1u32
+                let arr_k = arr_seen[v]
+                arr_seen[v] = arr_k + 1u32
+
+                let up = sr.cy() >= dr.cy()
+                let y0 = if dep_tot[u] > 1u32 {
+                    let step = std.f32.min(13.0, std.f32.max(6.0, (sr.h - 18.0) / (dep_tot[u] - 1u32).to_f32()))
+                    let half = (dep_tot[u] - 1u32).to_f32() * 0.5
+                    let sign: f32 = if up { 1.0 } else { -1.0 }
+                    std.f32.clamp(sr.cy() + sign * (dep_k.to_f32() - half) * step, sr.y + 9.0, sr.bottom() - 9.0)
+                } else {
+                    sr.cy()
+                }
+                let y3 = if arr_tot[v] > 1u32 {
+                    let step = std.f32.min(13.0, std.f32.max(6.0, (dr.h - 18.0) / (arr_tot[v] - 1u32).to_f32()))
+                    let half = (arr_tot[v] - 1u32).to_f32() * 0.5
+                    let sign: f32 = if up { -1.0 } else { 1.0 }
+                    std.f32.clamp(dr.cy() + sign * (arr_k.to_f32() - half) * step, dr.y + 9.0, dr.bottom() - 9.0)
+                } else {
+                    dr.cy()
+                }
+
+                let chan_x: f32 = 0.0
+                if use_left {
+                    let frontier = span_lo - 22.0
+                    for pk in 0u64..placed_r_lo.len() {
+                        if placed_r_hi[pk] >= r_lo && placed_r_lo[pk] <= r_hi {
+                            let cand = placed_outer[pk] - 16.0
+                            if cand < frontier { frontier = cand }
+                        }
+                    }
+                    if has_lbl {
+                        chan_x = frontier - pw * 0.5 - 6.0
+                        placed_outer.push(chan_x - pw * 0.5)
+                    } else {
+                        chan_x = frontier - 6.0
+                        placed_outer.push(chan_x - 6.0)
+                    }
+                } else {
+                    let frontier = span_hi + 22.0
+                    for pk in 0u64..placed_r_lo.len() {
+                        if placed_r_hi[pk] >= r_lo && placed_r_lo[pk] <= r_hi {
+                            let cand = placed_outer[pk] + 16.0
+                            if cand > frontier { frontier = cand }
+                        }
+                    }
+                    if has_lbl {
+                        chan_x = frontier + pw * 0.5 + 6.0
+                        placed_outer.push(chan_x + pw * 0.5)
+                    } else {
+                        chan_x = frontier + 6.0
+                        placed_outer.push(chan_x + 6.0)
+                    }
+                }
+                placed_r_lo.push(r_lo)
+                placed_r_hi.push(r_hi)
+
+                let u_blocked = false
+                let v_blocked = false
+                for ni in 0u64..n_nodes {
+                    if ni == u || ni == v { continue }
+                    let nr = c.node_rects[ni]
+                    if vg.ranks[ni] == vg.ranks[u] {
+                        if (use_left && nr.cx() < sr.cx()) || (!use_left && nr.cx() > sr.cx()) { u_blocked = true }
+                    }
+                    if vg.ranks[ni] == vg.ranks[v] {
+                        if (use_left && nr.cx() < dr.cx()) || (!use_left && nr.cx() > dr.cx()) { v_blocked = true }
+                    }
+                }
+
+                let pts = Vec.with_capacity<MmdPt>(6u64)
+                let rail_y0 = y0
+                let rail_y1 = y3
+                if u_blocked {
+                    let gy = sr.bottom() + 14.0
+                    pts.push(MmdPt.new(sr.cx(), sr.bottom()))
+                    pts.push(MmdPt.new(sr.cx(), gy))
+                    pts.push(MmdPt.new(chan_x, gy))
+                    rail_y0 = gy
+                } else {
+                    let sx = if use_left { sr.x } else { sr.right() }
+                    pts.push(MmdPt.new(sx, y0))
+                    pts.push(MmdPt.new(chan_x, y0))
+                }
+                if v_blocked {
+                    let gy = dr.y - 14.0
+                    pts.push(MmdPt.new(chan_x, gy))
+                    pts.push(MmdPt.new(dr.cx(), gy))
+                    pts.push(MmdPt.new(dr.cx(), dr.y))
+                    rail_y1 = gy
+                } else {
+                    let dx_p = if use_left { dr.x } else { dr.right() }
+                    pts.push(MmdPt.new(chan_x, y3))
+                    pts.push(MmdPt.new(dx_p, y3))
+                }
+                back_polylines[ei] = mmd_simplify_polyline(pts.view_of())
+                if has_lbl {
+                    back_pill_center[ei] = .Some(MmdPt.new(chan_x, (rail_y0 + rail_y1) * 0.5))
+                }
+            } else {
+                let frontier = span_hi + 22.0
+                for pk in 0u64..placed_r_lo.len() {
+                    if placed_r_hi[pk] >= r_lo && placed_r_lo[pk] <= r_hi {
+                        let cand = placed_outer[pk] + 16.0
+                        if cand > frontier { frontier = cand }
+                    }
+                }
+                let chan_y = if has_lbl { frontier + ph * 0.5 + 6.0 } else { frontier + 6.0 }
+                placed_outer.push(if has_lbl { chan_y + ph * 0.5 } else { chan_y + 6.0 })
+                placed_r_lo.push(r_lo)
+                placed_r_hi.push(r_hi)
+                let p0 = MmdPt.new(sr.cx(), sr.bottom())
+                let p3 = MmdPt.new(dr.cx(), dr.bottom())
+                let pts: Vec<MmdPt> = [p0, MmdPt.new(p0.x, chan_y), MmdPt.new(p3.x, chan_y), p3]
+                back_polylines[ei] = move pts
+                if has_lbl {
+                    back_pill_center[ei] = .Some(MmdPt.new((p0.x + p3.x) * 0.5, chan_y))
+                }
+            }
+        }
+    }
+
+    MmdBackRoutePlan {
+        has_backs: true
+        back_is_back: move back_is_back
+        back_polylines: move back_polylines
+        back_pill_center: move back_pill_center
+    }
+}
+
+// --- Stage 6: Emit subgraphs, nodes, edges, arrowheads & pills with semantic color roles ---
+
+@overflow(wrap)
+priv fn emit_subgraphs_and_nodes(
+    g: MmdGraph,
+    m: MmdGraphMetrics,
+    c: MmdCoords,
+    th: MmdTheme,
+    mut fills: Vec<MmdRectFill>,
+    mut tris: Vec<MmdTri>,
+    mut strokes: Vec<MmdStroke>,
+    mut labels: Vec<MmdLabel>,
+) {
+    let sub_font_pt: f32 = 12.5
+    let node_font_pt: f32 = 13.0
+
+    // Emit subgraphs (layer 0, parent before child).
+    for oi in 0u64..m.sub_order.len() {
+        let si = m.sub_order[oi]
+        let sg = g.subgraphs[si]
+        let sr = c.sub_rects[si]
+        let base_fill_role = if m.sub_depth[si] > 1u32 { MmdColorRole.SubgraphFillNested } else { MmdColorRole.SubgraphFill }
+        let (s_fill, s_fill_role) = if sg.style.fill is .Some(col) {
+            (mmd_rgba_to_ui(col), MmdColorRole.Custom)
+        } else {
+            (mmd_resolve_role_color(th, base_fill_role, th.sub_fill), base_fill_role)
+        }
+        let (s_border, s_border_role) = if sg.style.stroke is .Some(col) {
+            (mmd_rgba_to_ui(col), MmdColorRole.Custom)
+        } else {
+            (th.sub_border, MmdColorRole.SubgraphBorder)
+        }
+        let (s_ink, s_ink_role) = if sg.style.text_color is .Some(col) {
+            (mmd_rgba_to_ui(col), MmdColorRole.Custom)
+        } else {
+            (th.sub_title, MmdColorRole.SubgraphTitle)
+        }
+        let s_sw = sg.style.stroke_width ?? 1.25
+        let s_dashed = sg.style.dashed ?? false
+        if s_dashed {
+            fills.push(MmdRectFill { x: sr.x, y: sr.y, w: sr.w, h: sr.h, radius: 8.0, fill: s_fill, layer: 0u8, fill_role: s_fill_role })
+            mmd_emit_dashed_rect_border(sr, 8.0, s_sw, 6.5, s_border, s_border_role, 0u8, mut strokes)
+        } else {
+            fills.push(MmdRectFill { x: sr.x, y: sr.y, w: sr.w, h: sr.h, radius: 8.0, fill: s_fill, border_w: s_sw, border_color: s_border, layer: 0u8, fill_role: s_fill_role, border_role: s_border_role })
+        }
+        if !sg.title.is_empty() {
+            let tr = c.sub_title_rects[si]
+            fills.push(MmdRectFill {
+                x: tr.x - 8.0
+                y: tr.y - 2.0
+                w: tr.w + 16.0
+                h: tr.h + 4.0
+                radius: 4.0
+                fill: s_fill
+                layer: 3u8
+                fill_role: s_fill_role
+            })
+            labels.push(MmdLabel {
+                text: sg.title.clone()
+                x: sr.x + 8.0
+                y: tr.y
+                w: std.f32.max(tr.w, sr.w - 16.0)
+                h: tr.h
+                size_pt: sub_font_pt
+                weight: 600u16
+                align: .Center
+                color: s_ink
+                role: s_ink_role
+            })
+        }
+    }
+
+    // Emit nodes (layer 2).
+    for ni in 0u64..g.nodes.len() {
+        let nd = g.nodes[ni]
+        let nr = c.node_rects[ni]
+        let (fill, fill_role) = if nd.style.fill is .Some(col) {
+            (mmd_rgba_to_ui(col), MmdColorRole.Custom)
+        } else {
+            (mmd_resolve_role_color(th, nd.fill_role, th.node_fill), nd.fill_role)
+        }
+        let (cap_fill, cap_role) = if nd.style.fill is .Some(col) {
+            (mmd_rgba_to_ui(col), MmdColorRole.Custom)
+        } else {
+            (th.node_cap_fill, MmdColorRole.NodeCapFill)
+        }
+        let (border, border_role) = if nd.style.stroke is .Some(col) {
+            (mmd_rgba_to_ui(col), MmdColorRole.Custom)
+        } else {
+            (mmd_resolve_role_color(th, nd.border_role, th.node_border), nd.border_role)
+        }
+        let (ink, ink_role) = if nd.style.text_color is .Some(col) {
+            (mmd_rgba_to_ui(col), MmdColorRole.Custom)
+        } else {
+            (th.node_text, MmdColorRole.NodeText)
+        }
+        let sw = nd.style.stroke_width ?? 1.5
+        let dashed = nd.style.dashed ?? false
+        mmd_emit_node_shape(nd.shape, nr, fill, fill_role, cap_fill, cap_role, border, border_role, sw, dashed, mut fills, mut tris, mut strokes)
+
+        let n_lines = m.node_text[ni].lines.len()
+        if n_lines > 0u64 {
+            let line_h = m.node_text[ni].line_h
+            let total_h = n_lines.to_f32() * line_h
+            let text_cy = mmd_node_text_cy(nd.shape, nr)
+            let start_y = text_cy - total_h * 0.5
+            for li in 0u64..n_lines {
+                let txt = m.node_text[ni].lines[li]
+                if txt.is_empty() { continue }
+                labels.push(MmdLabel {
+                    text: txt.clone()
+                    x: nr.x + 4.0
+                    y: start_y + li.to_f32() * line_h
+                    w: std.f32.max(10.0, nr.w - 8.0)
+                    h: line_h
+                    size_pt: node_font_pt
+                    weight: 500u16
+                    align: .Center
+                    color: ink
+                    role: ink_role
+                })
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn emit_edges_to_scene(
+    g: MmdGraph,
+    m: MmdGraphMetrics,
+    vg: MmdVirtualGraph,
+    c: MmdCoords,
+    pb: MmdPortBusPlan,
+    br: MmdBackRoutePlan,
+    horiz: bool,
+    flip_across: bool,
+    th: MmdTheme,
+    mut fills: Vec<MmdRectFill>,
+    mut tris: Vec<MmdTri>,
+    mut strokes: Vec<MmdStroke>,
+    mut labels: Vec<MmdLabel>,
+) {
+    let n_nodes = g.nodes.len()
+    let n_subs = g.subgraphs.len()
+    let n_edges = g.edges.len()
+    let edge_font_pt: f32 = 11.5
+
+    let loop_seen = Vec.filled<u32>(n_nodes, 0u32)
+    let placed_pills = Vec.new<MmdRect>()
+    let wps = Vec.with_capacity<MmdPt>(16u64)
+    let simp = Vec.with_capacity<MmdPt>(16u64)
+
+    for ei in 0u64..n_edges {
+        let e = g.edges[ei]
+        if e.line is .Invisible || (!vg.e_active[ei] && !vg.e_self[ei]) { continue }
+
+        wps.clear()
+        let is_pre_simp = false
+        if vg.e_self[ei] && e.from < n_nodes {
+            let u = e.from
+            let sr = c.node_rects[u]
+            let lk = loop_seen[u]
+            loop_seen[u] = lk + 1u32
+            let loop_w: f32 = 34.0 + lk.to_f32() * 16.0
+            let dy = std.f32.clamp(sr.h * 0.28, 8.0, 15.0)
+            let cy = sr.cy()
+            let rx = sr.right() + loop_w
+            wps.push(MmdPt.new(sr.right(), cy - dy))
+            wps.push(MmdPt.new(rx, cy - dy))
+            wps.push(MmdPt.new(rx, cy + dy))
+            wps.push(MmdPt.new(sr.right(), cy + dy))
+            is_pre_simp = true
+        } else if e.from_sub is .Some(_) || e.to_sub is .Some(_) {
+            let sr = match e.from_sub {
+                .Some(fs) => if fs < n_subs { c.sub_rects[fs] } else { c.node_rects[e.from] }
+                .None => c.node_rects[e.from]
+            }
+            let dr = match e.to_sub {
+                .Some(ts) => if ts < n_subs { c.sub_rects[ts] } else { c.node_rects[e.to] }
+                .None => c.node_rects[e.to]
+            }
+            let p0 = if !horiz { MmdPt.new(sr.cx(), sr.bottom()) } else { MmdPt.new(sr.right(), sr.cy()) }
+            let p1 = if !horiz { MmdPt.new(dr.cx(), dr.y) } else { MmdPt.new(dr.x, dr.cy()) }
+            wps.push(p0)
+            if !horiz {
+                let mid_y = (p0.y + p1.y) * 0.5
+                wps.push(MmdPt.new(p0.x, mid_y))
+                wps.push(MmdPt.new(p1.x, mid_y))
+            } else {
+                let mid_x = (p0.x + p1.x) * 0.5
+                wps.push(MmdPt.new(mid_x, p0.y))
+                wps.push(MmdPt.new(mid_x, p1.y))
+            }
+            wps.push(p1)
+        } else if br.back_is_back[ei] {
+            let bp = br.back_polylines[ei].view_of()
+            for k in 0u64..bp.len() { wps.push(bp[k]) }
+            is_pre_simp = true
+        } else {
+            let u = e.from
+            let v = e.to
+            let sr = c.node_rects[u]
+            let dr = c.node_rects[v]
+            let p0_c = pb.out_port_pos[ei]
+            let pe_c = pb.in_port_pos[ei]
+            let p0 = mmd_face_port(g.nodes[u].shape, sr, horiz, !flip_across, p0_c)
+            let pe = mmd_face_port(g.nodes[v].shape, dr, horiz, flip_across, pe_c)
+            let dc = c.dummy_coords[ei].view_of()
+            let d_len = dc.len()
+            wps.push(p0)
+
+            if d_len == 0u64 {
+                let ru_i = vg.ranks[u].to_u64()
+                if pb.edge_bus_first[ei] is .Some(bsi) {
+                    let lane = pb.bus_segs[bsi].lane.to_f32()
+                    let raw_c = pb.gap_mid[ru_i] + (lane - pb.gap_half[ru_i]) * pb.gap_step[ru_i]
+                    let bc = if flip_across { c.total_across - raw_c } else { raw_c }
+                    if !horiz {
+                        wps.push(MmdPt.new(p0.x, bc))
+                        wps.push(MmdPt.new(pe.x, bc))
+                    } else {
+                        wps.push(MmdPt.new(bc, p0.y))
+                        wps.push(MmdPt.new(bc, pe.y))
+                    }
+                }
+            } else {
+                let ru_i = vg.ranks[u].to_u64()
+                let rv_prev_i = (vg.ranks[v] - 1u32).to_u64()
+                let dc0 = dc[0u64]
+                let first_along = if horiz { dc0.y } else { dc0.x }
+                if pb.edge_bus_first[ei] is .Some(bsi) {
+                    let lane = pb.bus_segs[bsi].lane.to_f32()
+                    let raw_c = pb.gap_mid[ru_i] + (lane - pb.gap_half[ru_i]) * pb.gap_step[ru_i]
+                    let bc = if flip_across { c.total_across - raw_c } else { raw_c }
+                    if !horiz {
+                        wps.push(MmdPt.new(p0.x, bc))
+                        wps.push(MmdPt.new(first_along, bc))
+                    } else {
+                        wps.push(MmdPt.new(bc, p0.y))
+                        wps.push(MmdPt.new(bc, first_along))
+                    }
+                }
+                let prev_along = first_along
+                for k in 1u64..d_len {
+                    let dk = dc[k]
+                    let cur_along = if horiz { dk.y } else { dk.x }
+                    if std.f32.abs(cur_along - prev_along) > 1.5 {
+                        let g_mid = ru_i + k
+                        let raw_c = pb.gap_mid[g_mid] - pb.gap_half[g_mid] * pb.gap_step[g_mid]
+                        let bc = if flip_across { c.total_across - raw_c } else { raw_c }
+                        if !horiz {
+                            wps.push(MmdPt.new(prev_along, bc))
+                            wps.push(MmdPt.new(cur_along, bc))
+                        } else {
+                            wps.push(MmdPt.new(bc, prev_along))
+                            wps.push(MmdPt.new(bc, cur_along))
+                        }
+                        prev_along = cur_along
+                    }
+                }
+                if pb.edge_bus_last[ei] is .Some(bsi) {
+                    let lane = pb.bus_segs[bsi].lane.to_f32()
+                    let raw_c = pb.gap_mid[rv_prev_i] + (lane - pb.gap_half[rv_prev_i]) * pb.gap_step[rv_prev_i]
+                    let bc = if flip_across { c.total_across - raw_c } else { raw_c }
+                    if !horiz {
+                        wps.push(MmdPt.new(prev_along, bc))
+                        wps.push(MmdPt.new(pe.x, bc))
+                    } else {
+                        wps.push(MmdPt.new(bc, prev_along))
+                        wps.push(MmdPt.new(bc, pe.y))
+                    }
+                }
+            }
+            wps.push(pe)
+        }
+
+        let pts = if is_pre_simp {
+            wps.view_of()
+        } else {
+            mmd_simplify_polyline_into(wps.view_of(), mut simp)
+            simp.view_of()
+        }
+        let np = pts.len()
+        if np < 2u64 { continue }
+        let is_thick = e.line is .Thick
+        let sw: f32 = if is_thick { 3.0 } else { 1.5 }
+        let dash_p: f32 = if e.line is .Dotted { 7.0 } else { 0.0 }
+        let col = if is_thick { th.edge_thick } else { th.edge_line }
+        let edge_role = if is_thick { MmdColorRole.EdgeThick } else { MmdColorRole.EdgeLine }
+        let corner_r: f32 = if vg.e_self[ei] { 8.0 } else { 10.0 }
+        mmd_emit_rounded_polyline_pre(pts, corner_r, sw, dash_p, col, edge_role, e.head_from, e.head_to, 1u8, mut strokes)
+        mmd_emit_arrowhead(e.head_from, pts[0u64], pts[1u64], sw, col, edge_role, mut tris, mut strokes)
+        mmd_emit_arrowhead(e.head_to, pts[np - 1u64], pts[np - 2u64], sw, col, edge_role, mut tris, mut strokes)
+
+        let e_lines = m.edge_text[ei].lines.view_of()
+        if !e_lines.is_empty() {
+            let pw = m.edge_text[ei].w + 14.0
+            let ph = m.edge_text[ei].h + 6.0
+            let line_h = m.edge_text[ei].line_h
+            let pill = if vg.e_self[ei] {
+                let rx = pts[1u64].x
+                let cy = (pts[1u64].y + pts[2u64].y) * 0.5
+                MmdRect.new(rx + 8.0, cy - ph * 0.5, pw, ph)
+            } else if br.has_backs && br.back_pill_center[ei] is .Some(pc) {
+                MmdRect.new(pc.x - pw * 0.5, pc.y - ph * 0.5, pw, ph)
+            } else {
+                mmd_place_edge_label_pill(
+                    pts, pw, ph,
+                    c.node_rects.view_of(), c.sub_title_rects.view_of(), placed_pills.view_of(),
+                )
+            }
+            placed_pills.push(pill)
+            fills.push(MmdRectFill {
+                x: pill.x
+                y: pill.y
+                w: pill.w
+                h: pill.h
+                radius: 4.0
+                fill: th.pill_fill
+                border_w: 1.0
+                border_color: th.pill_border
+                layer: 3u8
+                fill_role: .PillFill
+                border_role: .PillBorder
+            })
+            let start_y = pill.y + 3.0
+            for li in 0u64..e_lines.len() {
+                let txt = e_lines[li]
+                if txt.is_empty() { continue }
+                labels.push(MmdLabel {
+                    text: txt.clone()
+                    x: pill.x
+                    y: start_y + li.to_f32() * line_h
+                    w: pill.w
+                    h: line_h
+                    size_pt: edge_font_pt
+                    weight: 500u16
+                    align: .Center
+                    color: th.pill_text
+                    is_edge_label: true
+                    role: .PillText
+                })
+            }
+        }
+    }
+}
+
+// --- Core Compound Graph Layouter & Conservative LR/RL Pre-Estimator ---
+
+priv fn mmd_layout_graph_dir(g: MmdGraph, dir: mermaid.Dir, th: MmdTheme) -> MmdScene {
+    let n_nodes = g.nodes.len()
+    if n_nodes == 0u64 {
+        return MmdScene { width: 200.0, height: 80.0 }
+    }
+    let horiz = dir is .Right || dir is .Left
+    let flip_across = dir is .Up || dir is .Left
+
+    let m = measure_graph(g, horiz)
+    let vg = build_virtual_graph(g, m, horiz)
+    let c = assign_coordinates(g, m, vg, horiz, flip_across)
+    let pb = plan_ports_and_buses(g, vg, c, horiz)
+    let br = route_back_edges(g, m, vg, c, horiz)
+
+    let n_subs = g.subgraphs.len()
+    let n_edges = g.edges.len()
+    let fills = Vec.with_capacity<MmdRectFill>(n_nodes + n_subs * 2u64 + n_edges + 4u64)
+    let tris = Vec.with_capacity<MmdTri>(n_edges * 2u64 + n_nodes * 6u64 + 8u64)
+    let strokes = Vec.with_capacity<MmdStroke>(n_edges * 6u64 + n_nodes * 4u64 + 8u64)
+    let labels = Vec.with_capacity<MmdLabel>(n_nodes * 2u64 + n_edges + n_subs + 4u64)
+
+    emit_subgraphs_and_nodes(g, m, c, th, mut fills, mut tris, mut strokes, mut labels)
+    emit_edges_to_scene(g, m, vg, c, pb, br, horiz, flip_across, th, mut fills, mut tris, mut strokes, mut labels)
+    mmd_normalize_scene(
+        g, th, 24.0, 15.0,
+        c.node_rects.view_of(), m.node_sub.view_of(),
+        c.sub_rects.view_of(), m.sub_parent.view_of(),
+        move fills, move tris, move strokes, move labels,
+    )
+}
+
+@inline
+@overflow(wrap)
+priv fn mmd_est_node_min_w(shape: mermaid.NodeShape, label: str) -> f32 {
+    let tb: [u8] = label
+    let (tlo, thi) = ascii_trim_bounds(tb, 0u64, tb.len())
+    if tlo >= thi {
+        return 22.0
+    }
+    if shape is .Diamond {
+        return 112.0
+    }
+    let has_nl = std.bytes.find_byte(tb, tlo, thi, '\n') < thi
+    if !has_nl {
+        let lw = mmd_measure_bytes(tb[tlo..thi], 13.0, 500u16)
+        let ww = mmd_wrap_width_for_shape(shape, 134.0)
+        if lw <= ww {
+            return std.f32.max(96.0, lw + 36.0)
+        }
+    }
+    96.0
+}
+
+/// Conservative O(V + E) lower-bound width check for LR/RL graphs so long horizontal chains
+/// skip a wasted full LR layout pass when TD/BT fallback is clearly required.
+@overflow(wrap)
+priv fn mmd_estimate_lr_too_wide(g: MmdGraph, max_width: f32) -> bool {
+    let n_nodes = g.nodes.len()
+    if n_nodes < 5u64 || max_width <= 0.0 { return false }
+    let n_subs = g.subgraphs.len()
+    let n_edges = g.edges.len()
+
+    let node_sub = Vec.with_capacity<Option<u64>>(n_nodes)
+    for i in 0u64..n_nodes { node_sub.push(g.nodes[i].subgraph) }
+    let sub_parent = Vec.with_capacity<Option<u64>>(n_subs)
+    for si in 0u64..n_subs { sub_parent.push(g.subgraphs[si].parent) }
+    let (sub_enter, sub_exit, sub_depth, sub_order) = mmd_sub_ancestors(n_subs, sub_parent.view_of())
+
+    let e_active = Vec.filled<bool>(n_edges, false)
+    for ei in 0u64..n_edges {
+        let e = g.edges[ei]
+        if e.from_sub is .None && e.to_sub is .None {
+            if e.from < n_nodes && e.to < n_nodes && e.from != e.to {
+                e_active[ei] = true
+            }
+        } else {
+            e_active[ei] = true
+        }
+    }
+    let reversed = mmd_break_cycles(n_nodes, g.edges.view_of(), e_active.view_of())
+    let (ranks, max_rank) = mmd_assign_compound_ranks(
+        n_nodes, n_subs, node_sub.view_of(), sub_parent.view_of(),
+        sub_enter.view_of(), sub_exit.view_of(),
+        g.edges.view_of(), e_active.view_of(), reversed.view_of(),
+    )
+    let num_layers = max_rank.to_u64() + 1u64
+    if num_layers <= 1u64 { return false }
+
+    // Strict lower bound per rank width (zero wrapping allocations).
+    let rank_min_w = Vec.filled<f32>(num_layers, 0.0f32)
+    let rank_cnt = Vec.filled<u32>(num_layers, 0u32)
+    for i in 0u64..n_nodes {
+        let r = ranks[i].to_u64()
+        rank_cnt[r] = rank_cnt[r] + 1u32
+        let lb_w = mmd_est_node_min_w(g.nodes[i].shape, g.nodes[i].label)
+        if lb_w > rank_min_w[r] { rank_min_w[r] = lb_w }
+    }
+
+    let sub_exit_pad = Vec.filled<f32>(num_layers, 0.0f32)
+    let sub_enter_pad = Vec.filled<f32>(num_layers, 0.0f32)
+    if n_subs > 0u64 {
+        let s_has_r = Vec.filled<bool>(n_subs, false)
+        let s_min_r = Vec.filled<u32>(n_subs, std.u32.MAX)
+        let s_max_r = Vec.filled<u32>(n_subs, 0u32)
+        for ni in 0u64..n_nodes {
+            if node_sub[ni] is .Some(si) && si < n_subs {
+                let r = ranks[ni]
+                if !s_has_r[si] || r < s_min_r[si] { s_min_r[si] = r }
+                if !s_has_r[si] || r > s_max_r[si] { s_max_r[si] = r }
+                s_has_r[si] = true
+            }
+        }
+        let oi = sub_order.len()
+        while oi > 0u64 {
+            oi = oi - 1u64
+            let si = sub_order[oi]
+            if !s_has_r[si] { continue }
+            if sub_parent[si] is .Some(pi) && pi < n_subs {
+                if !s_has_r[pi] || s_min_r[si] < s_min_r[pi] { s_min_r[pi] = s_min_r[si] }
+                if !s_has_r[pi] || s_max_r[si] > s_max_r[pi] { s_max_r[pi] = s_max_r[si] }
+                s_has_r[pi] = true
+            }
+        }
+        let step_pad: f32 = 26.0
+        for si in 0u64..n_subs {
+            if !s_has_r[si] { continue }
+            let d = sub_depth[si].to_f32()
+            if s_min_r[si] > 0u32 {
+                let rp = (s_min_r[si] - 1u32).to_u64()
+                let ep = step_pad * d
+                if ep > sub_enter_pad[rp] { sub_enter_pad[rp] = ep }
+            }
+            let re = s_max_r[si].to_u64()
+            if re + 1u64 < num_layers {
+                let xp = step_pad * d
+                if xp > sub_exit_pad[re] { sub_exit_pad[re] = xp }
+            }
+        }
+    }
+
+    let lb_lr_w: f32 = 48.0
+    let max_per_rank: u32 = 1u32
+    for r in 0u64..num_layers {
+        lb_lr_w = lb_lr_w + rank_min_w[r]
+        if r + 1u64 < num_layers {
+            lb_lr_w = lb_lr_w + 42.0 + sub_exit_pad[r] + sub_enter_pad[r]
+        }
+        if rank_cnt[r] > max_per_rank { max_per_rank = rank_cnt[r] }
+    }
+
+    let threshold = (max_width / 0.80) * 1.15
+    if lb_lr_w <= threshold { return false }
+
+    let est_td_w = max_per_rank.to_f32() * 210.0
+        + (max_per_rank - 1u32).to_f32() * 34.0
+        + 48.0
+        + n_subs.to_f32() * 80.0
+    est_td_w < lb_lr_w * 0.75
+}
+
+priv fn mmd_layout_graph(g: MmdGraph, dark: bool, max_width: f32) -> MmdScene {
+    let th = mmd_theme_for(dark)
+    let horiz = g.dir is .Right || g.dir is .Left
+    if horiz && max_width > 0.0 && mmd_estimate_lr_too_wide(g, max_width) {
+        let alt_dir = if g.dir is .Right { mermaid.Dir.Down } else { mermaid.Dir.Up }
+        return mmd_layout_graph_dir(g, alt_dir, th)
+    }
+    let primary = mmd_layout_graph_dir(g, g.dir, th)
+    if horiz && max_width > 0.0 && primary.width > max_width / 0.80 {
+        let alt_dir = if g.dir is .Right { mermaid.Dir.Down } else { mermaid.Dir.Up }
+        let alt = mmd_layout_graph_dir(g, alt_dir, th)
+        if alt.width < primary.width * 0.90 {
+            return alt
+        }
+    }
+    primary
+}

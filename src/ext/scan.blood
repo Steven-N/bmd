@@ -1,0 +1,490 @@
+namespace bmd
+
+// ============================================================================
+// Extension Byte Scanner & Shared PUA Sentinel Codecs
+//   - Single-pass `scan_ext_mask` detecting candidate footnote definitions,
+//     dollar math, math fences, GitHub Alerts, and Mermaid fences.
+//   - Zero-allocation PUA sentinel encoders & decoders for math (`U+E000..E001`)
+//     and footnotes (`U+E010..E011`).
+//   - Shared low-level line, indent, fence, and ASCII helpers built on `text_util`.
+// ============================================================================
+
+@derive(Copy)
+priv struct ExtScanMask {
+    priv has_fn_def: bool
+    priv has_dollar: bool
+    priv has_math_fence: bool
+    priv has_alert: bool
+    priv has_mermaid: bool
+}
+
+@inline
+priv fn ext_is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+@inline
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+@inline
+@overflow(wrap)
+priv fn bytes_match_exact(b: [u8], at: u64, lit: [u8]) -> bool {
+    if at + lit.len() > b.len() { return false }
+    std.bytes.eq(b[at..(at + lit.len())], lit)
+}
+
+@inline
+priv fn has_non_ws_bytes(b: [u8]) -> bool {
+    for i in 0u64..b.len() {
+        if !ascii_is_ws(b[i]) {
+            return true
+        }
+    }
+    false
+}
+
+@inline
+priv fn ext_slice_str(b: [u8], lo: u64, hi: u64) -> str {
+    if lo >= hi || hi > b.len() { return "" }
+    bytes_to_str_lossy_fast(b[lo..hi])
+}
+
+@inline
+priv fn bytes_trimmed_to_str(b: [u8]) -> str {
+    let (lo, hi) = ascii_trim_bounds(b, 0u64, b.len())
+    if lo >= hi { return "" }
+    bytes_to_str_lossy_fast(b[lo..hi])
+}
+
+@overflow(wrap)
+priv fn ext_ascii_lower_str(b: [u8], lo: u64, hi: u64) -> str {
+    if lo >= hi || hi > b.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push_byte(ascii_lower_byte(b[i]))
+    }
+    out.into_str_lossy()
+}
+
+@inline
+@overflow(wrap)
+priv fn ext_scan_line(b: [u8], start: u64) -> (u64, u64) {
+    let n = b.len()
+    let nl = std.bytes.find_byte(b, start, n, '\n')
+    let cr = std.bytes.find_byte(b, start, nl, '\r')
+    if cr < nl {
+        let next = if cr + 1u64 < n && b[cr + 1u64] == '\n' { cr + 2u64 } else { cr + 1u64 }
+        (cr, next)
+    } else if nl < n {
+        (nl, nl + 1u64)
+    } else {
+        (n, n)
+    }
+}
+
+/// Count leading visual columns (tab-stop 4) and return `(cols, first_non_hws_byte)`.
+@inline
+@overflow(wrap)
+priv fn count_indent_cols(b: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let cols: u64 = 0u64
+    let i = lo
+    while i < hi {
+        let c = b[i]
+        if c == ' ' {
+            cols = cols + 1u64
+            i = i + 1u64
+        } else if c == '\t' {
+            cols = cols + (4u64 - (cols & 3u64))
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    (cols, i)
+}
+
+@overflow(wrap)
+priv fn match_fence_open(b: [u8], at: u64, line_end: u64) -> Option<(u8, u64)> {
+    if at + 3u64 > line_end { return .None }
+    let ch = b[at]
+    if ch != '`' && ch != '~' { return .None }
+    let i = at
+    while i < line_end && b[i] == ch { i = i + 1u64 }
+    let flen = i - at
+    if flen < 3u64 { return .None }
+    if ch == '`' {
+        // CommonMark §4.5: backtick fence info string may not contain backticks.
+        for k in i..line_end {
+            if b[k] == '`' { return .None }
+        }
+    }
+    .Some((ch, flen))
+}
+
+@overflow(wrap)
+priv fn is_fence_close(b: [u8], at: u64, line_end: u64, fch: u8, flen: u64) -> bool {
+    if at + flen > line_end { return false }
+    let i = at
+    while i < line_end && b[i] == fch { i = i + 1u64 }
+    if i - at < flen { return false }
+    for k in i..line_end {
+        if !ascii_is_hws(b[k]) { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn info_first_word_bounds(b: [u8], lo_in: u64, hi_in: u64) -> (u64, u64) {
+    let (lo, hi) = ascii_trim_bounds(b, lo_in, hi_in)
+    let end = lo
+    while end < hi {
+        let c = b[end]
+        if ascii_is_ws(c) || c == '{' || c == ',' {
+            break
+        }
+        end = end + 1u64
+    }
+    (lo, end)
+}
+
+priv fn is_mermaid_info_bytes(info: [u8]) -> bool {
+    let (lo, hi) = info_first_word_bounds(info, 0u64, info.len())
+    let word = info[lo..hi]
+    ascii_eq_ci(word, "mermaid") || ascii_eq_ci(word, "mmd")
+}
+
+priv fn is_math_info_bytes(info: [u8]) -> bool {
+    let (lo, hi) = info_first_word_bounds(info, 0u64, info.len())
+    let word = info[lo..hi]
+    ascii_eq_ci(word, "math")
+        || ascii_eq_ci(word, "latex")
+        || ascii_eq_ci(word, "tex")
+}
+
+/// True iff fence info slice `b[lo_in..hi_in]` starts with `math`, `latex`, or `tex` (case-insensitive).
+@overflow(wrap)
+priv fn is_math_fence_info(b: [u8], lo_in: u64, hi_in: u64) -> bool {
+    let (lo, hi) = ascii_trim_hws_bounds(b, lo_in, hi_in)
+    let end = lo
+    while end < hi {
+        let c = b[end]
+        if ascii_is_ws(c) || c == '{' || c == ',' { break }
+        end = end + 1u64
+    }
+    let word = b[lo..end]
+    ascii_eq_ci(word, "math")
+        || ascii_eq_ci(word, "latex")
+        || ascii_eq_ci(word, "tex")
+}
+
+priv fn first_word_lower_bytes(info: [u8]) -> str {
+    let (lo, hi) = info_first_word_bounds(info, 0u64, info.len())
+    ext_ascii_lower_str(info, lo, hi)
+}
+
+// --- Fast-path SIMD byte scanners ---
+
+@inline
+@overflow(wrap)
+priv fn has_bracket_pair(b: [u8], second: u8) -> bool {
+    let n = b.len()
+    let pos: u64 = 0u64
+    while pos + 1u64 < n {
+        let hit = std.bytes.find_byte(b, pos, n, '[')
+        if hit + 1u64 >= n {
+            return false
+        }
+        if b[hit + 1u64] == second {
+            return true
+        }
+        pos = hit + 1u64
+    }
+    false
+}
+
+@inline
+priv fn has_footnote_marker_bytes(b: [u8]) -> bool {
+    has_bracket_pair(b, '^')
+}
+
+@inline
+priv fn has_dollar_bytes(b: [u8]) -> bool {
+    let n = b.len()
+    std.bytes.find_byte(b, 0u64, n, '$') < n
+}
+
+/// Check if `b` starting at `line_start` (byte 0 or immediately after `\n` / `\r`)
+/// begins with 0–3 spaces followed by `[^label]:` before the next newline.
+@inline
+@overflow(wrap)
+priv fn check_fn_def_at_line_start(b: [u8], line_start: u64, n: u64) -> bool {
+    let i = line_start
+    let sp: u64 = 0u64
+    while i < n && b[i] == ' ' && sp < 4u64 {
+        i = i + 1u64
+        sp = sp + 1u64
+    }
+    if sp >= 4u64 || i + 4u64 >= n {
+        return false
+    }
+    if b[i] != '[' || b[i + 1u64] != '^' {
+        return false
+    }
+    let llo = i + 2u64
+    let k = llo
+    let limit = if llo + 1001u64 < n { llo + 1001u64 } else { n }
+    while k < limit {
+        let c = b[k]
+        if c == ']' {
+            return k > llo && k + 1u64 < n && b[k + 1u64] == ':'
+        }
+        if c == '[' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0u8 {
+            return false
+        }
+        k = k + 1u64
+    }
+    false
+}
+
+/// Check a candidate fence starting at `at` (which is `` ` `` or `~`) for math or mermaid info strings.
+@inline
+@overflow(wrap)
+priv fn scan_fence_at(
+    b: [u8],
+    at: u64,
+    n: u64,
+    ch: u8,
+    mut has_math_fence: bool,
+    mut has_mermaid: bool,
+) -> u64 {
+    let i = at
+    while i + 1u64 < n && b[i + 1u64] == ch {
+        i = i + 1u64
+    }
+    if i - at >= 2u64 {
+        let info = i + 1u64
+        while info < n && ascii_is_hws(b[info]) {
+            info = info + 1u64
+        }
+        // Only match 3..7 byte fence keywords (`tex`, `mmd`, `math`, `latex`, `mermaid`),
+        // so cap scan at 8 bytes to stay strictly O(1) even on whitespace-free adversarial inputs.
+        let wlimit = if info + 8u64 < n { info + 8u64 } else { n }
+        let end = info
+        while end < wlimit {
+            let ic = b[end]
+            if ascii_is_ws(ic) || ic == '{' || ic == ',' {
+                break
+            }
+            end = end + 1u64
+        }
+        let wlen = end - info
+        let at_word_end = end == n || ascii_is_ws(b[end]) || b[end] == '{' || b[end] == ','
+        if at_word_end && wlen >= 3u64 && wlen <= 7u64 {
+            let word = b[info..end]
+            if !has_math_fence && (wlen == 4u64 || wlen == 5u64 || wlen == 3u64) {
+                if ascii_eq_ci(word, "math")
+                    || ascii_eq_ci(word, "latex")
+                    || ascii_eq_ci(word, "tex")
+                {
+                    has_math_fence = true
+                }
+            }
+            if !has_mermaid && (wlen == 7u64 || wlen == 3u64) {
+                if ascii_eq_ci(word, "mermaid") || ascii_eq_ci(word, "mmd") {
+                    has_mermaid = true
+                }
+            }
+        }
+        return info
+    }
+    i + 1u64
+}
+
+/// Unified SIMD-accelerated scanner over `b` detecting all modern Markdown extensions using
+/// NEON/AVX `std.bytes.find_byte` jumps (`$`, `[`, `` ` ``, `~`) instead of scalar byte loops:
+///   - `has_fn_def`: candidate GFM footnote definition at start-of-line (`0..3` spaces + `[^label]:`)
+///   - `has_dollar`: any `$` byte (inline or display math)
+///   - `has_math_fence`: fenced ```` ```math ```` / `latex` / `tex` (or `~~~` variant)
+///   - `has_alert`: candidate uppercase GitHub Alert marker `[!N`/`[!T`/`[!I`/`[!W`/`[!C`
+///   - `has_mermaid`: fenced ```` ```mermaid ```` / `mmd` (or `~~~` variant)
+@overflow(wrap)
+priv fn scan_ext_mask(b: [u8]) -> ExtScanMask {
+    let n = b.len()
+    let has_dollar = std.bytes.find_byte(b, 0u64, n, '$') < n
+
+    // Single SIMD `[` scan checks both `[!ALERT]` markers and start-of-line `[^label]:` definitions.
+    let has_fn_def = false
+    let has_alert = false
+    let pos: u64 = 0u64
+    while pos + 2u64 < n && (!has_fn_def || !has_alert) {
+        let hit = std.bytes.find_byte(b, pos, n, '[')
+        if hit + 2u64 >= n { break }
+        let nxt = b[hit + 1u64]
+        if nxt == '!' && !has_alert {
+            let c2 = b[hit + 2u64]
+            if c2 == 'N' || c2 == 'T' || c2 == 'I' || c2 == 'W' || c2 == 'C' {
+                has_alert = true
+            }
+        } else if nxt == '^' && !has_fn_def {
+            // Confirm `hit` is preceded by 0..3 spaces after start-of-file or `\n`/`\r`.
+            let p = hit
+            let sp: u64 = 0u64
+            while p > 0u64 && b[p - 1u64] == ' ' && sp < 4u64 {
+                p = p - 1u64
+                sp = sp + 1u64
+            }
+            if sp < 4u64 && (p == 0u64 || b[p - 1u64] == '\n' || b[p - 1u64] == '\r') {
+                if check_fn_def_at_line_start(b, p, n) {
+                    has_fn_def = true
+                }
+            }
+        }
+        pos = hit + 1u64
+    }
+
+    // SIMD backtick and tilde fence scans for math/mermaid info strings (early-exits once both found).
+    let has_math_fence = false
+    let has_mermaid = false
+    pos = 0u64
+    while pos + 2u64 < n && (!has_math_fence || !has_mermaid) {
+        let hit = std.bytes.find_byte(b, pos, n, '`')
+        if hit + 2u64 >= n { break }
+        pos = scan_fence_at(b, hit, n, '`', mut has_math_fence, mut has_mermaid)
+    }
+    pos = 0u64
+    while pos + 2u64 < n && (!has_math_fence || !has_mermaid) {
+        let hit = std.bytes.find_byte(b, pos, n, '~')
+        if hit + 2u64 >= n { break }
+        pos = scan_fence_at(b, hit, n, '~', mut has_math_fence, mut has_mermaid)
+    }
+
+    ExtScanMask {
+        has_fn_def
+        has_dollar
+        has_math_fence
+        has_alert
+        has_mermaid
+    }
+}
+
+// --- Zero-Allocation PUA Sentinel Encoders & Decoders ---
+// Private Use Area framing (never appears in normal UTF-8; safe through pkg/md):
+//   Math:     U+E000 (EE 80 80) <idx> U+E001 (EE 80 81)
+//   Footnote: U+E010 (EE 80 90) <num>:<ref_ix> U+E011 (EE 80 91)
+
+@inline
+@overflow(wrap)
+priv fn is_math_open_at(b: [u8], i: u64) -> bool {
+    i + 2u64 < b.len() && b[i] == 0xEEu8 && b[i + 1u64] == 0x80u8 && b[i + 2u64] == 0x80u8
+}
+
+@inline
+@overflow(wrap)
+priv fn is_math_close_at(b: [u8], i: u64) -> bool {
+    i + 2u64 < b.len() && b[i] == 0xEEu8 && b[i + 1u64] == 0x80u8 && b[i + 2u64] == 0x81u8
+}
+
+@inline
+@overflow(wrap)
+priv fn is_fn_open_at(b: [u8], i: u64) -> bool {
+    i + 2u64 < b.len() && b[i] == 0xEEu8 && b[i + 1u64] == 0x80u8 && b[i + 2u64] == 0x90u8
+}
+
+@inline
+@overflow(wrap)
+priv fn is_fn_close_at(b: [u8], i: u64) -> bool {
+    i + 2u64 < b.len() && b[i] == 0xEEu8 && b[i + 1u64] == 0x80u8 && b[i + 2u64] == 0x91u8
+}
+
+@inline
+priv fn push_math_sentinel(mut out: std.bytes.Bytes, idx: u64) {
+    out.push_byte(0xEEu8)
+    out.push_byte(0x80u8)
+    out.push_byte(0x80u8)
+    out.push_u64(idx)
+    out.push_byte(0xEEu8)
+    out.push_byte(0x80u8)
+    out.push_byte(0x81u8)
+}
+
+@inline
+priv fn push_fn_sentinel(mut out: std.bytes.Bytes, num: u64, ref_ix: u64) {
+    out.push_byte(0xEEu8)
+    out.push_byte(0x80u8)
+    out.push_byte(0x90u8)
+    out.push_u64(num)
+    out.push_byte(':')
+    out.push_u64(ref_ix)
+    out.push_byte(0xEEu8)
+    out.push_byte(0x80u8)
+    out.push_byte(0x91u8)
+}
+
+@inline
+@overflow(wrap)
+priv fn has_pua_sentinel(b: [u8]) -> bool {
+    let n = b.len()
+    let pos: u64 = 0u64
+    while pos + 2u64 < n {
+        let hit = std.bytes.find_byte(b, pos, n, 0xEEu8)
+        if hit + 2u64 >= n { return false }
+        if b[hit + 1u64] == 0x80u8 && (b[hit + 2u64] == 0x80u8 || b[hit + 2u64] == 0x90u8) {
+            return true
+        }
+        pos = hit + 1u64
+    }
+    false
+}
+
+/// Decode `\u{E000}<idx>\u{E001}` starting at `at`.
+/// Returns `.Some((idx, next_pos))` where `next_pos` is immediately after `\u{E001}`.
+@inline
+@overflow(wrap)
+priv fn try_decode_math_sentinel(b: [u8], at: u64) -> Option<(u64, u64)> {
+    if !is_math_open_at(b, at) { return .None }
+    let n = b.len()
+    let d = at + 3u64
+    let idx: u64 = 0u64
+    let saw_digit = false
+    while d < n && ext_is_digit(b[d]) {
+        idx = idx * 10u64 + (b[d] - '0').to_u64()
+        d = d + 1u64
+        saw_digit = true
+    }
+    if saw_digit && is_math_close_at(b, d) {
+        return .Some((idx, d + 3u64))
+    }
+    .None
+}
+
+/// Decode `\u{E010}<num>:<ref_ix>\u{E011}` starting at `at`.
+/// Returns `.Some((num, ref_ix, next_pos))` where `next_pos` is immediately after `\u{E011}`.
+@inline
+@overflow(wrap)
+priv fn try_decode_fn_sentinel(b: [u8], at: u64) -> Option<(u64, u64, u64)> {
+    if !is_fn_open_at(b, at) { return .None }
+    let n = b.len()
+    let d = at + 3u64
+    let num: u64 = 0u64
+    let saw_num = false
+    while d < n && ext_is_digit(b[d]) {
+        num = num * 10u64 + (b[d] - '0').to_u64()
+        d = d + 1u64
+        saw_num = true
+    }
+    if !saw_num || d >= n || b[d] != ':' { return .None }
+    d = d + 1u64
+    let ref_ix: u64 = 0u64
+    let saw_ref = false
+    while d < n && ext_is_digit(b[d]) {
+        ref_ix = ref_ix * 10u64 + (b[d] - '0').to_u64()
+        d = d + 1u64
+        saw_ref = true
+    }
+    if saw_ref && is_fn_close_at(b, d) {
+        return .Some((num, ref_ix, d + 3u64))
+    }
+    .None
+}

@@ -1,0 +1,1378 @@
+namespace bmd
+
+// ============================================================================
+// Markdown Document Parser, Syntax Lexer & Task Checkbox Editor
+//   - `parse_document(source)` — full eager parse (code lexing + inline Unicode)
+//   - `parse_document_lazy(source)` — fast GUI parse skipping eager code lexing
+//     and non-heading Unicode math conversion (headings keep Unicode for Outline)
+//   - `lex_code_block` & `lex_code_block_flat` — syntax highlighting APIs
+//   - `extract_display_math` & `toggle_task_checkbox_in_source`
+// ============================================================================
+
+@derive(Copy)
+priv struct ParseOpts {
+    priv eager_lex: bool
+    priv eager_inline_unicode: bool
+}
+
+@derive(Copy)
+priv struct DocParseFlags {
+    priv has_footnotes: bool
+    priv doc_has_dollar: bool
+    priv allow_alerts: bool
+}
+
+// --- Display Math Extraction ---
+
+@overflow(wrap)
+priv fn has_unescaped_double_dollar(b: [u8]) -> bool {
+    let n = b.len()
+    let pos: u64 = 0u64
+    while pos + 1u64 < n {
+        let hit = std.bytes.find_byte(b, pos, n, '$')
+        if hit + 1u64 >= n { return false }
+        if b[hit + 1u64] == '$' {
+            let bs: u64 = 0u64
+            let k = hit
+            while k > 0u64 && b[k - 1u64] == '\\' {
+                bs = bs + 1u64
+                k = k - 1u64
+            }
+            if (bs & 1u64) == 0u64 {
+                return true
+            }
+        }
+        pos = hit + 1u64
+    }
+    false
+}
+
+/// Returns the inner LaTeX source if `b` is a standalone display math block (`$$...$$`).
+pub fn extract_display_math(b: [u8]) -> Option<str> {
+    let (lo, hi) = ascii_trim_bounds(b, 0u64, b.len())
+    if hi - lo >= 5u64
+        && b[lo] == '$'
+        && b[lo + 1u64] == '$'
+        && b[hi - 2u64] == '$'
+        && b[hi - 1u64] == '$'
+    {
+        let inner = b[(lo + 2u64)..(hi - 2u64)]
+        if !has_unescaped_double_dollar(inner) {
+            let (ilo, ihi) = ascii_trim_bounds(inner, 0u64, inner.len())
+            if ilo < ihi {
+                return .Some(bytes_to_str_lossy_fast(inner[ilo..ihi]))
+            }
+        }
+    }
+    .None
+}
+
+@inline
+priv fn looks_like_display_math(b: [u8]) -> bool {
+    let (lo, hi) = ascii_trim_bounds(b, 0u64, b.len())
+    hi - lo >= 5u64
+        && b[lo] == '$'
+        && b[lo + 1u64] == '$'
+        && b[hi - 2u64] == '$'
+        && b[hi - 1u64] == '$'
+}
+
+// --- Syntax Highlighting Lexers ---
+
+@inline
+priv fn tone_merge_group(tone: syntax.Tone) -> u8 {
+    match tone {
+        .Plain | .Space | .Variable => 0u8
+        .Keyword => 1u8
+        .StringLit => 2u8
+        .Comment => 3u8
+        .Number | .Constant => 4u8
+        .Type => 5u8
+        .Function => 6u8
+        .Property | .Parameter => 7u8
+        .Operator | .Punctuation => 8u8
+        .Addition => 9u8
+        .Deletion => 10u8
+        .Info => 11u8
+    }
+}
+
+@overflow(wrap)
+priv fn push_merged_styled_spans(pos: u64, line_len: u64, raw_spans: [syntax.Span], mut dst: Vec<StyledSpan>) {
+    if raw_spans.is_empty() {
+        if line_len > 0u64 {
+            dst.push(StyledSpan { start: pos, end: pos + line_len, tone: .Plain })
+        }
+        return
+    }
+    let has_cur = false
+    let cur_start: u64 = 0u64
+    let cur_end: u64 = 0u64
+    let cur_tone = syntax.Tone.Plain
+    let cur_group: u8 = 0u8
+    let cur_is_space = false
+    for i in 0u64..raw_spans.len() {
+        let sp = raw_spans[i]
+        if sp.start >= sp.end || sp.end > line_len { continue }
+        let s = pos + sp.start
+        let e = pos + sp.end
+        let is_sp = sp.tone == syntax.Tone.Space
+        let grp = tone_merge_group(sp.tone)
+        if !has_cur {
+            has_cur = true
+            cur_start = s
+            cur_end = e
+            cur_tone = sp.tone
+            cur_group = grp
+            cur_is_space = is_sp
+        } else if s == cur_end && is_sp {
+            cur_end = e
+        } else if s == cur_end && cur_is_space {
+            cur_end = e
+            cur_tone = sp.tone
+            cur_group = grp
+            cur_is_space = false
+        } else if s == cur_end && grp == cur_group {
+            cur_end = e
+        } else {
+            dst.push(StyledSpan { start: cur_start, end: cur_end, tone: cur_tone })
+            cur_start = s
+            cur_end = e
+            cur_tone = sp.tone
+            cur_group = grp
+            cur_is_space = is_sp
+        }
+    }
+    if has_cur {
+        dst.push(StyledSpan { start: cur_start, end: cur_end, tone: cur_tone })
+    }
+}
+
+@overflow(wrap)
+priv fn push_merged_flat_spans(pos: u64, line_len: u64, raw_spans: [syntax.Span], mut dst: Vec<FlatCodeSpan>) {
+    if pos > 0xFFFF_FFFFu64 { return }
+    if raw_spans.is_empty() {
+        if line_len > 0u64 && pos + line_len <= 0xFFFF_FFFFu64 {
+            dst.push(FlatCodeSpan { start: pos.to_u32(), end: (pos + line_len).to_u32(), tone: .Plain })
+        }
+        return
+    }
+    let has_cur = false
+    let cur_start: u64 = 0u64
+    let cur_end: u64 = 0u64
+    let cur_tone = syntax.Tone.Plain
+    let cur_group: u8 = 0u8
+    let cur_is_space = false
+    for i in 0u64..raw_spans.len() {
+        let sp = raw_spans[i]
+        if sp.start >= sp.end || sp.end > line_len { continue }
+        let s = pos + sp.start
+        let e = pos + sp.end
+        if e > 0xFFFF_FFFFu64 { break }
+        let is_sp = sp.tone == syntax.Tone.Space
+        let grp = tone_merge_group(sp.tone)
+        if !has_cur {
+            has_cur = true
+            cur_start = s
+            cur_end = e
+            cur_tone = sp.tone
+            cur_group = grp
+            cur_is_space = is_sp
+        } else if s == cur_end && is_sp {
+            cur_end = e
+        } else if s == cur_end && cur_is_space {
+            cur_end = e
+            cur_tone = sp.tone
+            cur_group = grp
+            cur_is_space = false
+        } else if s == cur_end && grp == cur_group {
+            cur_end = e
+        } else {
+            dst.push(FlatCodeSpan { start: cur_start.to_u32(), end: cur_end.to_u32(), tone: cur_tone })
+            cur_start = s
+            cur_end = e
+            cur_tone = sp.tone
+            cur_group = grp
+            cur_is_space = is_sp
+        }
+    }
+    if has_cur {
+        dst.push(FlatCodeSpan { start: cur_start.to_u32(), end: cur_end.to_u32(), tone: cur_tone })
+    }
+}
+
+/// Syntax-highlight a fenced code block into per-line merged `CodeLine` spans.
+@overflow(wrap)
+pub fn lex_code_block(lang: str, raw: str) -> Vec<CodeLine> {
+    let rb: [u8] = raw
+    let n = rb.len()
+    let est_lines = (n >> 5u64) + 4u64
+    let result = Vec.with_capacity<CodeLine>(est_lines)
+    let lexer = syntax.start(lang)
+    let spans_buf = Vec.with_capacity<syntax.Span>(32u64)
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(rb, pos, n, '\n')
+        let line_end = if nl > pos && rb[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        let line: view str = raw[pos..line_end]
+        let line_len = line_end - pos
+        syntax.lex_line(mut lexer, line, mut spans_buf)
+        let cap = if spans_buf.len() > 8u64 { 8u64 } else { spans_buf.len() + 1u64 }
+        let styled = Vec.with_capacity<StyledSpan>(cap)
+        push_merged_styled_spans(pos, line_len, spans_buf.view_of(), mut styled)
+        result.push(CodeLine { spans: move styled })
+        pos = if nl < n { nl + 1u64 } else { n }
+    }
+    result
+}
+
+/// Syntax-highlight a fenced code block into a single flat span buffer + line offset table,
+/// avoiding per-line `Vec<StyledSpan>` heap allocations.
+@overflow(wrap)
+pub fn lex_code_block_flat(lang: str, raw: str) -> FlatCodeHighlight {
+    let rb: [u8] = raw
+    let n = rb.len()
+    let est_lines = (n >> 5u64) + 4u64
+    let spans = Vec.with_capacity<FlatCodeSpan>(est_lines * 3u64)
+    let line_offsets = Vec.with_capacity<u32>(est_lines + 1u64)
+    line_offsets.push(0u32)
+    let lexer = syntax.start(lang)
+    let spans_buf = Vec.with_capacity<syntax.Span>(32u64)
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(rb, pos, n, '\n')
+        let line_end = if nl > pos && rb[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        let line: view str = raw[pos..line_end]
+        let line_len = line_end - pos
+        syntax.lex_line(mut lexer, line, mut spans_buf)
+        push_merged_flat_spans(pos, line_len, spans_buf.view_of(), mut spans)
+        line_offsets.push(spans.len().to_u32())
+        pos = if nl < n { nl + 1u64 } else { n }
+    }
+    FlatCodeHighlight {
+        spans: move spans
+        line_offsets: move line_offsets
+    }
+}
+
+// --- Parser Context & Inline Collector ---
+
+priv struct ParseCtx {
+    priv mermaid_count: u64
+    priv math_count: u64
+    priv image_count: u64
+    priv code_count: u64
+    priv inline_math: Vec<InlineMathSpec>
+    priv inline_math_dedup: Map<str, u64>
+    priv fn_origins: Vec<Vec<u64>>
+    priv record_origins: bool
+    priv has_footnotes: bool
+    priv doc_has_dollar: bool
+    priv body_offset: u64
+    priv track_checkboxes: bool
+    priv collect_headings: bool
+    priv allow_alerts: bool
+    priv opts: ParseOpts
+}
+
+priv fn ParseCtx.intern_inline_math(mut ctx: ParseCtx, tex: str, font_size: f32, display: bool) -> u64 {
+    let sz_tenths = (font_size.to_f64() * 10.0).to_u64()
+    let disp_bit: u64 = if display { 1u64 } else { 0u64 }
+    let key = "$sz_tenths|$disp_bit|$tex"
+    if ctx.inline_math_dedup.get_cloned_str(key) is .Some(existing) {
+        return existing
+    }
+    let id = ctx.inline_math.len()
+    ctx.inline_math_dedup.insert(move key, id)
+    ctx.inline_math.push(InlineMathSpec { source: tex.clone(), font_size, display })
+    id
+}
+
+priv fn ParseCtx.record_fn_origin(mut ctx: ParseCtx, fn_num: u64, block_index: u64) {
+    if !ctx.record_origins || fn_num == 0u64 || fn_num > ctx.fn_origins.len() {
+        return
+    }
+    let slot = fn_num - 1u64
+    if !ctx.fn_origins[slot].contains(block_index) {
+        ctx.fn_origins[slot].push(block_index)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum InlineCollectMode {
+    PlainOnly
+    RunsRawMath
+    RunsUnicodeMath
+}
+
+priv struct InlineCollector {
+    priv plain: std.bytes.Bytes
+    priv links: Vec<str>
+    priv runs: Vec<InlineRun>
+    priv footnote_refs: Vec<u64>
+    priv pending_buf: std.bytes.Bytes
+    priv pending_active: bool
+    priv pending_style: InlineStyle
+    priv pending_href: str
+    priv collect_runs: bool
+    priv eager_math_unicode: bool
+    priv strong_depth: u64
+    priv em_depth: u64
+    priv del_depth: u64
+    priv link_depth: u64
+    priv cur_href: str
+    priv image_count: u64
+    priv sole_image_dest: str
+    priv sole_image_alt: std.bytes.Bytes
+    priv in_image: bool
+    priv non_image_text: bool
+}
+
+priv fn InlineCollector.new() -> InlineCollector {
+    InlineCollector {
+        plain: std.bytes.Bytes.with_capacity(256u64)
+        links: Vec.new<str>()
+        runs: Vec.new<InlineRun>()
+        footnote_refs: Vec.new<u64>()
+        pending_buf: std.bytes.Bytes.with_capacity(128u64)
+        pending_active: false
+        pending_style: InlineStyle.Plain
+        pending_href: ""
+        collect_runs: false
+        eager_math_unicode: true
+        strong_depth: 0u64
+        em_depth: 0u64
+        del_depth: 0u64
+        link_depth: 0u64
+        cur_href: ""
+        image_count: 0u64
+        sole_image_dest: ""
+        sole_image_alt: std.bytes.Bytes.new()
+        in_image: false
+        non_image_text: false
+    }
+}
+
+priv fn InlineCollector.reset(mut c: InlineCollector, mode: InlineCollectMode) {
+    c.plain.clear()
+    c.links.clear()
+    c.runs.clear()
+    c.footnote_refs.clear()
+    c.pending_buf.clear()
+    c.pending_active = false
+    c.pending_style = InlineStyle.Plain
+    c.pending_href = ""
+    c.collect_runs = mode != InlineCollectMode.PlainOnly
+    c.eager_math_unicode = mode == InlineCollectMode.RunsUnicodeMath
+    c.strong_depth = 0u64
+    c.em_depth = 0u64
+    c.del_depth = 0u64
+    c.link_depth = 0u64
+    c.cur_href = ""
+    c.image_count = 0u64
+    c.sole_image_dest = ""
+    c.sole_image_alt.clear()
+    c.in_image = false
+    c.non_image_text = false
+}
+
+@inline
+priv fn InlineCollector.current_text_style(c: InlineCollector) -> InlineStyle {
+    if c.link_depth > 0u64 { return InlineStyle.Link }
+    if c.del_depth > 0u64 { return InlineStyle.Strike }
+    if c.strong_depth > 0u64 && c.em_depth > 0u64 { return InlineStyle.BoldItalic }
+    if c.strong_depth > 0u64 { return InlineStyle.Bold }
+    if c.em_depth > 0u64 { return InlineStyle.Italic }
+    InlineStyle.Plain
+}
+
+priv fn InlineCollector.flush_pending_run(mut c: InlineCollector) {
+    if !c.pending_active { return }
+    let txt = bytes_to_str_lossy_fast(c.pending_buf.view_of())
+    let href = std.mem.replace(mut c.pending_href, "")
+    c.pending_buf.clear()
+    c.pending_active = false
+    if !txt.is_empty() {
+        c.runs.push(InlineRun {
+            text: move txt
+            style: c.pending_style
+            href: move href
+            math_index: .None
+            fn_num: .None
+        })
+    }
+}
+
+/// Coalesce adjacent same-style, same-href, newline-free text runs in O(1) amortized time
+/// via the reusable `pending_buf` byte accumulator (avoids O(k^2) string reallocation).
+priv fn InlineCollector.push_run_bytes(mut c: InlineCollector, text: [u8], style: InlineStyle, href: str) {
+    if text.is_empty() { return }
+    let can_merge = style != InlineStyle.Code
+        && style != InlineStyle.Math
+        && style != InlineStyle.FootnoteRef
+    let has_nl = std.bytes.find_byte(text, 0u64, text.len(), '\n') < text.len()
+    if c.pending_active && can_merge && !has_nl && c.pending_style == style && c.pending_href == href {
+        c.pending_buf.push_bytes(text)
+        return
+    }
+    c.flush_pending_run()
+    if can_merge && !has_nl {
+        c.pending_active = true
+        c.pending_style = style
+        c.pending_href = href.clone()
+        c.pending_buf.clear()
+        c.pending_buf.push_bytes(text)
+    } else {
+        c.runs.push(InlineRun {
+            text: bytes_to_str_lossy_fast(text)
+            style
+            href: href.clone()
+            math_index: .None
+            fn_num: .None
+        })
+    }
+}
+
+@overflow(wrap)
+priv fn InlineCollector.push_decoded_text(
+    mut c: InlineCollector,
+    text: [u8],
+    math_spans: [ExtractedMath],
+) {
+    if !c.collect_runs {
+        c.plain.push_bytes(text)
+        return
+    }
+    let n = text.len()
+    let st = c.current_text_style()
+    let href = if st == InlineStyle.Link { c.cur_href.clone() } else { "" }
+    if !has_pua_sentinel(text) {
+        c.plain.push_bytes(text)
+        c.push_run_bytes(text, st, href)
+        return
+    }
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        if text[i] == 0xEEu8 {
+            if try_decode_math_sentinel(text, i) is .Some((idx, next_i)) {
+                if idx < math_spans.len() {
+                    if i > run_start {
+                        let seg = text[run_start..i]
+                        c.plain.push_bytes(seg)
+                        c.push_run_bytes(seg, st, href)
+                    }
+                    c.flush_pending_run()
+                    let ms = math_spans[idx]
+                    if c.eager_math_unicode {
+                        c.plain.push_str(math_tex_to_unicode(ms.tex))
+                    } else {
+                        c.plain.push_str(ms.tex)
+                    }
+                    c.runs.push(InlineRun {
+                        text: ms.tex.clone()
+                        style: InlineStyle.Math
+                        href: if ms.display { "1" } else { "" }
+                        math_index: .None
+                        fn_num: .None
+                    })
+                    i = next_i
+                    run_start = i
+                    continue
+                }
+            } else if try_decode_fn_sentinel(text, i) is .Some((num, _, next_i)) {
+                if num > 0u64 {
+                    if i > run_start {
+                        let seg = text[run_start..i]
+                        c.plain.push_bytes(seg)
+                        c.push_run_bytes(seg, st, href)
+                    }
+                    c.flush_pending_run()
+                    c.plain.push_byte('[')
+                    c.plain.push_u64(num)
+                    c.plain.push_byte(']')
+                    if !c.footnote_refs.contains(num) {
+                        c.footnote_refs.push(num)
+                    }
+                    c.runs.push(InlineRun {
+                        text: "$num"
+                        style: InlineStyle.FootnoteRef
+                        href: ""
+                        math_index: .None
+                        fn_num: .Some(num)
+                    })
+                    i = next_i
+                    run_start = i
+                    continue
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if run_start < n {
+        let seg = text[run_start..n]
+        c.plain.push_bytes(seg)
+        c.push_run_bytes(seg, st, href)
+    }
+}
+
+priv fn InlineCollector.on_event(
+    mut c: InlineCollector,
+    ev: md.Inline,
+    math_spans: [ExtractedMath],
+) {
+    match ev {
+        .Text { text } => {
+            if c.in_image {
+                c.sole_image_alt.push_bytes(text)
+            } else {
+                if !c.non_image_text && has_non_ws_bytes(text) {
+                    c.non_image_text = true
+                }
+                c.push_decoded_text(text, math_spans)
+            }
+        }
+        .Code { text } => {
+            if c.in_image {
+                c.sole_image_alt.push_bytes(text)
+            } else {
+                c.non_image_text = true
+                c.plain.push_bytes(text)
+                if c.collect_runs {
+                    c.push_run_bytes(text, InlineStyle.Code, "")
+                }
+            }
+        }
+        .Html { text } => {
+            if !c.in_image && has_non_ws_bytes(text) {
+                c.non_image_text = true
+                c.plain.push_bytes(text)
+                if c.collect_runs {
+                    let st = c.current_text_style()
+                    c.push_run_bytes(text, st, "")
+                }
+            }
+        }
+        .Autolink { text, .. } => {
+            c.non_image_text = true
+            c.plain.push_bytes(text)
+            if c.collect_runs {
+                let s = bytes_to_str_lossy_fast(text)
+                c.push_run_bytes(text, InlineStyle.Link, s)
+            }
+        }
+        .Open { tag } => {
+            if c.collect_runs {
+                match tag {
+                    .Strong => c.strong_depth = c.strong_depth + 1u64
+                    .Em => c.em_depth = c.em_depth + 1u64
+                    .Del => c.del_depth = c.del_depth + 1u64
+                }
+            }
+        }
+        .Close { tag } => {
+            if c.collect_runs {
+                match tag {
+                    .Strong => if c.strong_depth > 0u64 { c.strong_depth = c.strong_depth - 1u64 }
+                    .Em => if c.em_depth > 0u64 { c.em_depth = c.em_depth - 1u64 }
+                    .Del => if c.del_depth > 0u64 { c.del_depth = c.del_depth - 1u64 }
+                }
+            }
+        }
+        .Link { dest, .. } => {
+            let d = bytes_to_str_lossy_fast(dest)
+            if c.collect_runs {
+                c.link_depth = c.link_depth + 1u64
+                c.cur_href = d.clone()
+            }
+            if !d.is_empty() && !c.links.contains(d) {
+                c.links.push(move d)
+            }
+        }
+        .EndLink => {
+            if c.collect_runs && c.link_depth > 0u64 {
+                c.link_depth = c.link_depth - 1u64
+                if c.link_depth == 0u64 {
+                    c.cur_href = ""
+                }
+            }
+        }
+        .Image { dest, .. } => {
+            c.in_image = true
+            c.image_count = c.image_count + 1u64
+            if c.image_count == 1u64 {
+                c.sole_image_dest = bytes_to_str_lossy_fast(dest)
+            }
+        }
+        .EndImage => {
+            c.in_image = false
+        }
+        .Break { kind } => {
+            if !c.in_image {
+                match kind {
+                    .Soft => {
+                        c.plain.push_byte(' ')
+                        if c.collect_runs {
+                            let st = c.current_text_style()
+                            let href = if st == InlineStyle.Link { c.cur_href.clone() } else { "" }
+                            c.push_run_bytes(" ", st, href)
+                        }
+                    }
+                    .Hard => {
+                        c.plain.push_byte('\n')
+                        if c.collect_runs {
+                            c.flush_pending_run()
+                            c.runs.push(InlineRun {
+                                text: "\n"
+                                style: InlineStyle.Plain
+                                href: ""
+                                math_index: .None
+                                fn_num: .None
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn intern_math_runs(mut runs: Vec<InlineRun>, font_size: f32, mut ctx: ParseCtx) {
+    for i in 0u64..runs.len() {
+        if runs[i].style == InlineStyle.Math {
+            let is_disp = !runs[i].href.is_empty()
+            let mid = ctx.intern_inline_math(runs[i].text, font_size, is_disp)
+            runs[i].math_index = .Some(mid)
+            runs[i].href = ""
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn is_plain_inline_bytes(b: [u8]) -> bool {
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '*' || c == '_' || c == '~' || c == '`' || c == '[' || c == ']' || c == '!' || c == '\\' || c == '<' || c == '&' || c == '\n' || c == '\r' || c == '$' || c == 0xEEu8 {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn push_decoded_cell_text(mut out: std.bytes.Bytes, text: [u8], math_spans: [ExtractedMath]) {
+    if !has_pua_sentinel(text) {
+        out.push_bytes(text)
+        return
+    }
+    let n = text.len()
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        if text[i] == 0xEEu8 {
+            if try_decode_math_sentinel(text, i) is .Some((idx, next_i)) {
+                if idx < math_spans.len() {
+                    if i > run_start { out.push_bytes(text[run_start..i]) }
+                    out.push_str(math_tex_to_unicode(math_spans[idx].tex))
+                    i = next_i
+                    run_start = i
+                    continue
+                }
+            } else if try_decode_fn_sentinel(text, i) is .Some((num, _, next_i)) {
+                if num > 0u64 {
+                    if i > run_start { out.push_bytes(text[run_start..i]) }
+                    out.push_byte('[')
+                    out.push_u64(num)
+                    out.push_byte(']')
+                    i = next_i
+                    run_start = i
+                    continue
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if run_start < n {
+        out.push_bytes(text[run_start..n])
+    }
+}
+
+priv fn parse_cell_plain(
+    mut inlines: md.Inlines,
+    mut scratch: std.bytes.Bytes,
+    mut shield_buf: std.bytes.Bytes,
+    mut cell_math: Vec<ExtractedMath>,
+    ctx: ParseCtx,
+    raw_cell: [u8],
+) -> str {
+    if is_plain_inline_bytes(raw_cell) {
+        return bytes_trimmed_to_str(raw_cell)
+    }
+    let has_math = if ctx.doc_has_dollar && has_dollar_bytes(raw_cell) {
+        cell_math.clear()
+        shield_buf.clear()
+        shield_inline_math_slice(raw_cell, true, mut cell_math, mut shield_buf)
+    } else {
+        false
+    }
+    let input = if has_math { shield_buf.view_of() } else { raw_cell }
+    let has_sent = has_math || (ctx.has_footnotes && has_pua_sentinel(input))
+    scratch.clear()
+    inlines.parse_cell(input) { ev =>
+        match ev {
+            .Text { text } => {
+                if has_sent {
+                    push_decoded_cell_text(mut scratch, text, cell_math.view_of())
+                } else {
+                    scratch.push_bytes(text)
+                }
+            }
+            .Code { text } | .Autolink { text, .. } => scratch.push_bytes(text)
+            .Html { text } => {
+                if has_non_ws_bytes(text) {
+                    scratch.push_bytes(text)
+                }
+            }
+            .Break { kind } => {
+                match kind {
+                    .Soft => scratch.push_byte(' ')
+                    .Hard => scratch.push_byte('\n')
+                }
+            }
+            _ => ()
+        }
+    }
+    bytes_trimmed_to_str(scratch.view_of())
+}
+
+// --- Task Checkbox Source Editor ---
+
+@inline
+priv fn find_task_checkbox_byte(src: [u8], start: u64, end: u64) -> Option<u64> {
+    let limit = if end < src.len() { end } else { src.len() }
+    let i = start
+    while i + 2u64 < limit {
+        let c = src[i]
+        if c == '\n' || c == '\r' { break }
+        if c == '[' && src[i + 2u64] == ']' {
+            let inner = src[i + 1u64]
+            if inner == ' ' || inner == 'x' || inner == 'X' {
+                return .Some(i + 1u64)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Toggle a GFM task list marker (`[ ]` <-> `[x]`) at exact `byte_offset` in `src`,
+/// preserving every other byte of the document verbatim.
+pub fn toggle_task_checkbox_in_source(src: str, byte_offset: u64) -> Option<(str, md.TaskState)> {
+    let b: [u8] = src
+    if byte_offset == 0u64 || byte_offset + 1u64 >= b.len() {
+        return .None
+    }
+    if b[byte_offset - 1u64] != '[' || b[byte_offset + 1u64] != ']' {
+        return .None
+    }
+    let cur = b[byte_offset]
+    let (rep, next_state): (u8, md.TaskState) = if cur == ' ' {
+        ('x', md.TaskState.Checked)
+    } else if cur == 'x' || cur == 'X' {
+        (' ', md.TaskState.Unchecked)
+    } else {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    out.push_bytes(b[0u64..byte_offset])
+    out.push_byte(rep)
+    out.push_bytes(b[(byte_offset + 1u64)..b.len()])
+    .Some((std.bytes.Bytes.into_str_lossy(move out), next_state))
+}
+
+/// Inline heading font size table matching the GUI heading typography (`[28, 22, 18, 16, 14.5]`).
+@inline
+priv fn heading_inline_font_size(level: u64) -> f32 {
+    if level <= 1u64 { 28.0 }
+    else if level == 2u64 { 22.0 }
+    else if level == 3u64 { 18.0 }
+    else if level == 4u64 { 16.0 }
+    else { 14.5 }
+}
+
+// --- Block Builder & Decomposed Event Handlers ---
+
+priv struct BlockBuilder {
+    priv out_blocks: Vec<DocBlock>
+    priv headings: Vec<HeadingEntry>
+    priv quote_depth: u64
+    priv list_depth: u64
+    priv in_list_item: bool
+    priv cur_ordered: bool
+    priv cur_ordinal: u64
+    priv cur_task: md.TaskState
+    priv cur_checkbox_byte: Option<u64>
+    priv item_has_para: bool
+    priv in_alert: bool
+    priv alert_kind: AlertKind
+    priv alert_blocks: Vec<DocBlock>
+    priv skip_alert_para_prefix: bool
+    priv alert_para_rest: u64
+}
+
+priv fn BlockBuilder.new(collect_headings: bool) -> BlockBuilder {
+    BlockBuilder {
+        out_blocks: Vec.with_capacity<DocBlock>(if collect_headings { 64u64 } else { 4u64 })
+        headings: Vec.with_capacity<HeadingEntry>(if collect_headings { 16u64 } else { 0u64 })
+        quote_depth: 0u64
+        list_depth: 0u64
+        in_list_item: false
+        cur_ordered: false
+        cur_ordinal: 0u64
+        cur_task: md.TaskState.None
+        cur_checkbox_byte: .None
+        item_has_para: false
+        in_alert: false
+        alert_kind: AlertKind.Note
+        alert_blocks: Vec.new<DocBlock>()
+        skip_alert_para_prefix: false
+        alert_para_rest: 0u64
+    }
+}
+
+@inline
+priv fn BlockBuilder.push_block(mut b: BlockBuilder, move blk: DocBlock) {
+    if b.in_alert {
+        b.alert_blocks.push(move blk)
+    } else {
+        b.out_blocks.push(move blk)
+    }
+}
+
+priv fn handle_quote_open(mut b: BlockBuilder, batch: md.Batch, ei: u64, count: u64, allow_alerts: bool) {
+    let n_ev = batch.events.len()
+    if allow_alerts && !b.in_alert && b.quote_depth == 0u64 && b.list_depth == 0u64 && count == 1u64 && ei + 1u64 < n_ev {
+        if batch.events[ei + 1u64] is .Para { text, .. } {
+            let pslice = text.slice(batch.text)
+            if match_alert_para_prefix(pslice) is .Some((kind, rest_start)) {
+                let has_body_in_para = rest_start < pslice.len() && has_non_ws_bytes(pslice[rest_start..pslice.len()])
+                let has_next_block = ei + 2u64 < n_ev && !(batch.events[ei + 2u64] is .EndQuote { .. })
+                if has_body_in_para || has_next_block {
+                    b.in_alert = true
+                    b.alert_kind = kind
+                    b.alert_blocks.clear()
+                    b.skip_alert_para_prefix = true
+                    b.alert_para_rest = rest_start
+                }
+            }
+        }
+    }
+    b.quote_depth = b.quote_depth + count
+}
+
+priv fn handle_list_item_open(
+    mut b: BlockBuilder,
+    batch: md.Batch,
+    src_bytes: [u8],
+    ei: u64,
+    kind: md.ListKind,
+    position: md.ItemPosition,
+    task: md.TaskState,
+    ctx: ParseCtx,
+) {
+    if position is .First { .. } {
+        b.list_depth = b.list_depth + 1u64
+    }
+    b.in_list_item = true
+    b.item_has_para = false
+    b.cur_task = task
+    b.cur_checkbox_byte = if !ctx.track_checkboxes || b.in_alert || task == md.TaskState.None || ei >= batch.sources.len() {
+        Option<u64>.None
+    } else {
+        let sp = batch.sources[ei]
+        match find_task_checkbox_byte(src_bytes, sp.start, sp.end) {
+            .Some(off) => .Some(ctx.body_offset + off)
+            .None => .None
+        }
+    }
+    match kind {
+        .Bullet => {
+            b.cur_ordered = false
+            b.cur_ordinal = 0u64
+        }
+        .Ordered { start } => {
+            b.cur_ordered = true
+            b.cur_ordinal = start
+        }
+    }
+}
+
+priv fn handle_heading_event(
+    mut b: BlockBuilder,
+    mut ctx: ParseCtx,
+    mut inlines: md.Inlines,
+    mut col: InlineCollector,
+    mut shield_buf: std.bytes.Bytes,
+    mut local_math: Vec<ExtractedMath>,
+    level: u64,
+    slice: [u8],
+) {
+    let block_idx = b.out_blocks.len()
+    let plain = ""
+    let runs = Vec.new<InlineRun>()
+    let fn_refs = Vec.new<u64>()
+    if is_plain_inline_bytes(slice) {
+        plain = bytes_trimmed_to_str(slice)
+    } else {
+        let has_math = if ctx.doc_has_dollar && has_dollar_bytes(slice) {
+            local_math.clear()
+            shield_buf.clear()
+            shield_inline_math_slice(slice, false, mut local_math, mut shield_buf)
+        } else {
+            false
+        }
+        let eff = if has_math { shield_buf.view_of() } else { slice }
+        let rich = has_math || (ctx.has_footnotes && has_pua_sentinel(eff))
+        let h_pt = heading_inline_font_size(level)
+        // Headings always compute Unicode plain text so the Outline sidebar renders math cleanly.
+        col.reset(if rich { InlineCollectMode.RunsUnicodeMath } else { InlineCollectMode.PlainOnly })
+        inlines.parse(eff) { iev => col.on_event(iev, local_math.view_of()) }
+        col.flush_pending_run()
+        plain = bytes_trimmed_to_str(col.plain.view_of())
+        if rich {
+            runs = std.mem.replace(mut col.runs, Vec.new<InlineRun>())
+            intern_math_runs(mut runs, h_pt, mut ctx)
+            fn_refs = std.mem.replace(mut col.footnote_refs, Vec.new<u64>())
+            for ri in 0u64..fn_refs.len() {
+                ctx.record_fn_origin(fn_refs[ri], block_idx)
+            }
+        }
+    }
+    if ctx.collect_headings && !b.in_alert {
+        b.headings.push(HeadingEntry {
+            level
+            title: plain.clone()
+            block_index: block_idx
+        })
+    }
+    b.push_block(DocBlock.Heading {
+        level
+        text: move plain
+        runs: move runs
+        footnote_refs: move fn_refs
+    })
+}
+
+priv fn handle_para_event(
+    mut b: BlockBuilder,
+    mut ctx: ParseCtx,
+    mut inlines: md.Inlines,
+    mut col: InlineCollector,
+    mut shield_buf: std.bytes.Bytes,
+    mut local_math: Vec<ExtractedMath>,
+    raw_slice: [u8],
+) {
+    let slice = if b.skip_alert_para_prefix {
+        b.skip_alert_para_prefix = false
+        if b.alert_para_rest >= raw_slice.len() {
+            return
+        }
+        let tail = raw_slice[b.alert_para_rest..raw_slice.len()]
+        if !has_non_ws_bytes(tail) {
+            return
+        }
+        tail
+    } else {
+        raw_slice
+    }
+
+    let eff_qd = if b.in_alert && b.quote_depth > 0u64 { b.quote_depth - 1u64 } else { b.quote_depth }
+    let origin_idx = b.out_blocks.len()
+
+    let math_opt = if ctx.doc_has_dollar && looks_like_display_math(slice) {
+        extract_display_math(slice)
+    } else {
+        Option<str>.None
+    }
+    if math_opt is .Some(math_src) {
+        let idx = ctx.math_count
+        ctx.math_count = ctx.math_count + 1u64
+        b.push_block(DocBlock.Math { index: idx, source: move math_src })
+        return
+    }
+    if is_plain_inline_bytes(slice) {
+        let plain = bytes_trimmed_to_str(slice)
+        if b.in_list_item && !b.item_has_para {
+            b.item_has_para = true
+            b.push_block(DocBlock.ListItem {
+                depth: if b.list_depth > 0u64 { b.list_depth - 1u64 } else { 0u64 }
+                ordered: b.cur_ordered
+                ordinal: b.cur_ordinal
+                task: b.cur_task
+                checkbox_byte: b.cur_checkbox_byte
+                text: move plain
+                runs: Vec.new<InlineRun>()
+                links: Vec.new<str>()
+                footnote_refs: Vec.new<u64>()
+            })
+        } else {
+            b.push_block(DocBlock.Paragraph {
+                text: move plain
+                runs: Vec.new<InlineRun>()
+                links: Vec.new<str>()
+                footnote_refs: Vec.new<u64>()
+                quote_depth: eff_qd
+            })
+        }
+        return
+    }
+
+    let has_math = if ctx.doc_has_dollar && has_dollar_bytes(slice) {
+        local_math.clear()
+        shield_buf.clear()
+        shield_inline_math_slice(slice, false, mut local_math, mut shield_buf)
+    } else {
+        false
+    }
+    let eff = if has_math { shield_buf.view_of() } else { slice }
+    let rich = has_math || (ctx.has_footnotes && has_pua_sentinel(eff))
+    let pt: f32 = if eff_qd > 0u64 { 14.5 } else { 15.0 }
+    let mode = if !rich {
+        InlineCollectMode.PlainOnly
+    } else if ctx.opts.eager_inline_unicode {
+        InlineCollectMode.RunsUnicodeMath
+    } else {
+        InlineCollectMode.RunsRawMath
+    }
+    col.reset(mode)
+    inlines.parse(eff) { iev => col.on_event(iev, local_math.view_of()) }
+    col.flush_pending_run()
+
+    if col.image_count == 1u64 && !col.non_image_text && !col.sole_image_dest.is_empty() {
+        let idx = ctx.image_count
+        ctx.image_count = ctx.image_count + 1u64
+        let alt = bytes_trimmed_to_str(col.sole_image_alt.view_of())
+        let dest = std.mem.replace(mut col.sole_image_dest, "")
+        b.push_block(DocBlock.Image {
+            index: idx
+            alt: move alt
+            dest: move dest
+        })
+        return
+    }
+
+    let plain = bytes_trimmed_to_str(col.plain.view_of())
+    let links = std.mem.replace(mut col.links, Vec.new<str>())
+    let runs = if rich {
+        let r = std.mem.replace(mut col.runs, Vec.new<InlineRun>())
+        intern_math_runs(mut r, pt, mut ctx)
+        move r
+    } else {
+        Vec.new<InlineRun>()
+    }
+    let fn_refs = if rich {
+        let fr = std.mem.replace(mut col.footnote_refs, Vec.new<u64>())
+        for ri in 0u64..fr.len() {
+            ctx.record_fn_origin(fr[ri], origin_idx)
+        }
+        move fr
+    } else {
+        Vec.new<u64>()
+    }
+    if b.in_list_item && !b.item_has_para {
+        b.item_has_para = true
+        b.push_block(DocBlock.ListItem {
+            depth: if b.list_depth > 0u64 { b.list_depth - 1u64 } else { 0u64 }
+            ordered: b.cur_ordered
+            ordinal: b.cur_ordinal
+            task: b.cur_task
+            checkbox_byte: b.cur_checkbox_byte
+            text: move plain
+            runs: move runs
+            links: move links
+            footnote_refs: move fn_refs
+        })
+    } else {
+        b.push_block(DocBlock.Paragraph {
+            text: move plain
+            runs: move runs
+            links: move links
+            footnote_refs: move fn_refs
+            quote_depth: eff_qd
+        })
+    }
+}
+
+priv fn handle_code_event(mut b: BlockBuilder, mut ctx: ParseCtx, info_slice: [u8], text_slice: [u8]) {
+    if is_mermaid_info_bytes(info_slice) {
+        let idx = ctx.mermaid_count
+        ctx.mermaid_count = ctx.mermaid_count + 1u64
+        b.push_block(DocBlock.Mermaid { index: idx, source: bytes_to_str_lossy_fast(text_slice) })
+    } else if is_math_info_bytes(info_slice) {
+        let idx = ctx.math_count
+        ctx.math_count = ctx.math_count + 1u64
+        b.push_block(DocBlock.Math { index: idx, source: bytes_trimmed_to_str(text_slice) })
+    } else {
+        let idx = ctx.code_count
+        ctx.code_count = ctx.code_count + 1u64
+        let lang = first_word_lower_bytes(info_slice)
+        let body = bytes_to_str_lossy_fast(text_slice)
+        let lines = if ctx.opts.eager_lex {
+            lex_code_block(lang, body)
+        } else {
+            Vec.new<CodeLine>()
+        }
+        b.push_block(DocBlock.Code {
+            index: idx
+            lang: move lang
+            raw: move body
+            lines: move lines
+        })
+    }
+}
+
+priv fn handle_table_event(
+    mut b: BlockBuilder,
+    ctx: ParseCtx,
+    batch: md.Batch,
+    mut inlines: md.Inlines,
+    mut cell_buf: std.bytes.Bytes,
+    mut shield_buf: std.bytes.Bytes,
+    mut local_math: Vec<ExtractedMath>,
+    mut row_spans: Vec<md.Span>,
+    table_bytes: [u8],
+    layout: md.TableLayout,
+) {
+    let col_count = if layout.end >= layout.start { layout.end - layout.start } else { 0u64 }
+    let headers = Vec.with_capacity<TableCell>(col_count)
+    for ci in layout.start..layout.end {
+        let tc = batch.columns[ci]
+        let cell_txt = parse_cell_plain(mut inlines, mut cell_buf, mut shield_buf, mut local_math, ctx, tc.cell.slice(table_bytes))
+        headers.push(TableCell { text: move cell_txt, align: tc.align })
+    }
+    let rows = Vec.new<TableRow>()
+    if layout.body <= table_bytes.len() {
+        let body = table_bytes[layout.body..table_bytes.len()]
+        let bn = body.len()
+        let pos: u64 = 0u64
+        while pos < bn {
+            let nl = std.bytes.find_byte(body, pos, bn, '\n')
+            let line_end = if nl > pos && body[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+            let lb = body[pos..line_end]
+            pos = if nl < bn { nl + 1u64 } else { bn }
+            if !has_non_ws_bytes(lb) { continue }
+            md.split_table_row(lb, mut row_spans)
+            let cells = Vec.with_capacity<TableCell>(col_count)
+            for j in 0u64..col_count {
+                let align = if j < headers.len() { headers[j].align } else { md.Align.None }
+                let cell_txt = if j < row_spans.len() {
+                    parse_cell_plain(mut inlines, mut cell_buf, mut shield_buf, mut local_math, ctx, row_spans[j].slice(lb))
+                } else {
+                    ""
+                }
+                cells.push(TableCell { text: move cell_txt, align })
+            }
+            rows.push(TableRow { cells: move cells })
+        }
+    }
+    b.push_block(DocBlock.Table { headers: move headers, rows: move rows })
+}
+
+priv fn parse_blocks(
+    src: str,
+    move ctx_in: ParseCtx,
+) -> (Vec<DocBlock>, Vec<HeadingEntry>, ParseCtx) {
+    let ctx = move ctx_in
+    let b = BlockBuilder.new(ctx.collect_headings)
+    let src_bytes: [u8] = src
+
+    md.parse_events(src, md.Flavor.Document) { batch, mut inlines =>
+        let col = InlineCollector.new()
+        let cell_buf = std.bytes.Bytes.with_capacity(128u64)
+        let shield_buf = std.bytes.Bytes.new()
+        let local_math = Vec.new<ExtractedMath>()
+        let row_spans = Vec.with_capacity<md.Span>(16u64)
+        let n_ev = batch.events.len()
+
+        for ei in 0u64..n_ev {
+            match batch.events[ei] {
+                .Quote { count } => {
+                    handle_quote_open(mut b, batch, ei, count, ctx.allow_alerts)
+                }
+                .EndQuote { count } => {
+                    b.quote_depth = if b.quote_depth > count { b.quote_depth - count } else { 0u64 }
+                    if b.in_alert && b.quote_depth == 0u64 {
+                        let children = std.mem.replace(mut b.alert_blocks, Vec.new<DocBlock>())
+                        b.out_blocks.push(DocBlock.Alert { kind: b.alert_kind, blocks: move children })
+                        b.in_alert = false
+                    }
+                }
+                .Item { kind, position, task } => {
+                    handle_list_item_open(mut b, batch, src_bytes, ei, kind, position, task, ctx)
+                }
+                .EndItem => {
+                    b.in_list_item = false
+                    b.item_has_para = false
+                    b.cur_checkbox_byte = .None
+                }
+                .EndList { count, .. } => {
+                    b.list_depth = if b.list_depth > count { b.list_depth - count } else { 0u64 }
+                    b.in_list_item = false
+                    b.item_has_para = false
+                    b.cur_checkbox_byte = .None
+                }
+                .Heading { level, text } => {
+                    handle_heading_event(mut b, mut ctx, mut inlines, mut col, mut shield_buf, mut local_math, level, text.slice(batch.text))
+                }
+                .Para { text, .. } => {
+                    handle_para_event(mut b, mut ctx, mut inlines, mut col, mut shield_buf, mut local_math, text.slice(batch.text))
+                }
+                .Rule => {
+                    b.push_block(DocBlock.Rule)
+                }
+                .Code { info, text } => {
+                    handle_code_event(mut b, mut ctx, info.slice(batch.text), text.slice(batch.text))
+                }
+                .Raw { text } => {
+                    let slice = text.slice(batch.text)
+                    if ctx.doc_has_dollar && looks_like_display_math(slice) {
+                        if extract_display_math(slice) is .Some(math_src) {
+                            let idx = ctx.math_count
+                            ctx.math_count = ctx.math_count + 1u64
+                            b.push_block(DocBlock.Math { index: idx, source: move math_src })
+                        }
+                    }
+                }
+                .Table { text, layout } => {
+                    handle_table_event(mut b, ctx, batch, mut inlines, mut cell_buf, mut shield_buf, mut local_math, mut row_spans, text.slice(batch.text), layout)
+                }
+            }
+        }
+    }
+
+    if b.in_alert && !b.alert_blocks.is_empty() {
+        let children = std.mem.replace(mut b.alert_blocks, Vec.new<DocBlock>())
+        b.out_blocks.push(DocBlock.Alert { kind: b.alert_kind, blocks: move children })
+    }
+    (move b.out_blocks, move b.headings, move ctx)
+}
+
+priv fn parse_document_core(
+    parse_src: str,
+    move fm: Option<Frontmatter>,
+    body_offset: u64,
+    flags: DocParseFlags,
+    opts: ParseOpts,
+    footnotes: [ResolvedFootnote],
+) -> Document {
+    let fn_origins = Vec.with_capacity<Vec<u64>>(footnotes.len())
+    for _ in 0u64..footnotes.len() {
+        fn_origins.push(Vec.new<u64>())
+    }
+
+    let init_ctx = ParseCtx {
+        mermaid_count: 0u64
+        math_count: 0u64
+        image_count: 0u64
+        code_count: 0u64
+        inline_math: Vec.new<InlineMathSpec>()
+        inline_math_dedup: Map.new<str, u64>()
+        fn_origins: move fn_origins
+        record_origins: !footnotes.is_empty()
+        has_footnotes: flags.has_footnotes
+        doc_has_dollar: flags.doc_has_dollar
+        body_offset
+        track_checkboxes: !flags.has_footnotes
+        collect_headings: true
+        allow_alerts: flags.allow_alerts
+        opts
+    }
+
+    let (blocks, headings, ctx) = parse_blocks(parse_src, move init_ctx)
+
+    let footnote_section_block = Option<u64>.None
+    if !footnotes.is_empty() {
+        ctx.record_origins = false
+        ctx.track_checkboxes = false
+        ctx.collect_headings = false
+        ctx.allow_alerts = false
+        let fn_items = Vec.with_capacity<FootnoteDocItem>(footnotes.len())
+        for fi in 0u64..footnotes.len() {
+            let rf = footnotes[fi]
+            let rfb: [u8] = rf.body
+            ctx.doc_has_dollar = has_dollar_bytes(rfb)
+            let (fn_blocks, _, next_ctx) = parse_blocks(rf.body, move ctx)
+            ctx = move next_ctx
+            let origins = if fi < ctx.fn_origins.len() {
+                let ov = Vec.with_capacity<u64>(ctx.fn_origins[fi].len())
+                for oi in 0u64..ctx.fn_origins[fi].len() {
+                    ov.push(ctx.fn_origins[fi][oi])
+                }
+                move ov
+            } else {
+                Vec.new<u64>()
+            }
+            fn_items.push(FootnoteDocItem {
+                number: rf.number
+                label: rf.label.clone()
+                ref_count: rf.ref_count
+                blocks: move fn_blocks
+                origin_blocks: move origins
+            })
+        }
+        footnote_section_block = .Some(blocks.len())
+        blocks.push(DocBlock.Footnotes { items: move fn_items })
+    }
+
+    Document {
+        blocks: move blocks
+        headings: move headings
+        frontmatter: move fm
+        inline_math: move ctx.inline_math
+        footnote_section_block
+        mermaid_count: ctx.mermaid_count
+        math_count: ctx.math_count
+        image_count: ctx.image_count
+        code_count: ctx.code_count
+    }
+}
+
+priv fn parse_document_with_opts(source: str, opts: ParseOpts) -> Document {
+    let fm_split = split_frontmatter(source)
+    let body_src: view str = source[fm_split.body_start..source.len()]
+    let body_bytes: [u8] = body_src
+    let mask = scan_ext_mask(body_bytes)
+
+    let fn_res = if mask.has_fn_def {
+        process_footnotes(body_src, false)
+    } else {
+        FootnoteResult {
+            has_footnotes: false
+            clean_body: .None
+            footnotes: Vec.new<ResolvedFootnote>()
+        }
+    }
+    let flags = DocParseFlags {
+        has_footnotes: fn_res.has_footnotes
+        doc_has_dollar: mask.has_dollar
+        allow_alerts: mask.has_alert
+    }
+    match fn_res.clean_body {
+        .Some(cb) => parse_document_core(cb, move fm_split.fm, fm_split.body_start, flags, opts, fn_res.footnotes.view_of())
+        .None => parse_document_core(body_src, move fm_split.fm, fm_split.body_start, flags, opts, fn_res.footnotes.view_of())
+    }
+}
+
+/// Parse a Markdown document into renderable blocks, pre-lexed code, Mermaid/LaTeX nodes,
+/// YAML frontmatter, GitHub Alerts, GFM Footnotes, inline LaTeX math, and TOC.
+pub fn parse_document(source: str) -> Document {
+    parse_document_with_opts(source, ParseOpts { eager_lex: true, eager_inline_unicode: true })
+}
+
+/// Fast GUI-oriented parse identical to `parse_document`, except code blocks are left
+/// unlexed (`lines: Vec.new()` for on-demand `lex_code_block_flat`) and non-heading
+/// inline math skips eager Unicode conversion (headings still compute Unicode for Outline).
+pub fn parse_document_lazy(source: str) -> Document {
+    parse_document_with_opts(source, ParseOpts { eager_lex: false, eager_inline_unicode: false })
+}

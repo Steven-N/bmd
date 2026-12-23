@@ -74,12 +74,13 @@ jobs:
           blood pkg fetch
           blood check
           blood test
-          blood lint doc.blood media.blood mermaid_scene.blood mermaid_layout.blood files.blood gui.blood main.blood bmd_tests.blood bench.blood
+          blood lint bmd
           blood build bmd.main --opt 3 --lto thin -o bmd
           chmod +x bmd
           ./bmd --version
           ./bmd -t examples/demo.md > /dev/null
           ./bmd -t examples/stress.md > /dev/null
+          ./bmd -t examples/stress-extreme.md > /dev/null
 
       - name: Package archive and checksum
         shell: bash

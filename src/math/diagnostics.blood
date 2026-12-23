@@ -1,0 +1,118 @@
+namespace bmd
+
+// ============================================================================
+// Structured LaTeX Diagnostic Formatting (for GUI Error Cards)
+//   - Byte-offset to 1-based `(line, col)` mapping
+//   - Offending control-sequence / scalar token extraction
+//   - Bounded snippet previews via shared `make_snippet_preview`
+// ============================================================================
+
+@overflow(wrap)
+priv fn offset_to_line_col(src: str, offset: u64) -> (u64, u64) {
+    let b: [u8] = src
+    let limit = if offset < b.len() { offset } else { b.len() }
+    let line: u64 = 1u64
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        if b[i] == '\n' {
+            line = line + 1u64
+            line_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    (line, (limit - line_start) + 1u64)
+}
+
+@overflow(wrap)
+priv fn extract_offending_token(src: str, offset: u64) -> str {
+    let b: [u8] = src
+    let n = b.len()
+    if offset >= n {
+        return "end of input"
+    }
+    let c = b[offset]
+    if c == '\\' {
+        if offset + 1u64 < n && tex_is_alpha(b[offset + 1u64]) {
+            let e = offset + 1u64
+            while e < n && tex_is_alpha(b[e]) { e = e + 1u64 }
+            let cmd = b[(offset + 1u64)..e]
+            if (tex_eq(cmd, "begin") || tex_eq(cmd, "end")) && e < n && b[e] == '{' {
+                let (_, ae, ok) = skip_balanced_braces(b, e)
+                if ok && ae - offset <= 36u64 {
+                    return bytes_to_str_lossy_fast(b[offset..ae])
+                }
+            }
+            let cap = if e - offset > 32u64 { offset + 32u64 } else { e }
+            return bytes_to_str_lossy_fast(b[offset..cap])
+        }
+        let end = if offset + 2u64 <= n { offset + 2u64 } else { n }
+        return bytes_to_str_lossy_fast(b[offset..end])
+    }
+    let step = std.text.scalar_len(c)
+    let end = if step == 0u64 || offset + step > n { offset + 1u64 } else { offset + step }
+    bytes_to_str_lossy_fast(b[offset..end])
+}
+
+priv fn parse_error_kind_desc(kind: math.tex.ParseErrorKind) -> str {
+    match kind {
+        .InputTooLarge => "Expression exceeds maximum size limit (16 KiB)"
+        .TooManyTokens => "Expression exceeds maximum token limit"
+        .TooManyNodes => "Expression exceeds maximum AST node limit"
+        .DepthExceeded => "Maximum nesting depth exceeded"
+        .TooManyMatrixCells => "Matrix exceeds maximum cell limit"
+        .InvalidUtf8 => "Invalid UTF-8 byte sequence"
+        .UnexpectedEof => "Unexpected end of expression"
+        .UnexpectedToken => "Unexpected token"
+        .UnclosedGroup => "Unclosed '{' group"
+        .UnmatchedRight => "Unmatched '\\right' without matching '\\left'"
+        .UnclosedLeft => "Unclosed '\\left' without matching '\\right'"
+        .InvalidDelimiter => "Invalid delimiter"
+        .DoubleScript => "Duplicate subscript or superscript on the same base"
+        .MissingArgument => "Missing required command argument"
+        .UnknownCommand => "Unknown LaTeX command"
+        .UnknownEnvironment => "Unknown environment"
+        .MismatchedEnvironment => "Mismatched '\\begin'/'\\end' environment"
+        .UnclosedEnvironment => "Unclosed '\\begin' environment"
+        .UnexpectedAlignment => "Unexpected alignment separator ('&' or '\\\\') outside environment"
+    }
+}
+
+priv fn parse_error_title(kind: math.tex.ParseErrorKind) -> str {
+    match kind {
+        .InputTooLarge | .TooManyTokens | .TooManyNodes | .DepthExceeded | .TooManyMatrixCells => "LaTeX Limit Exceeded"
+        _ => "LaTeX Parse Error"
+    }
+}
+
+priv fn layout_error_desc(kind: math.tex.LayoutErrorKind) -> str {
+    match kind {
+        .InvalidFontSize => "Invalid font size for math layout"
+        .InvalidDocument => "Invalid math document structure"
+        .LimitExceeded => "Equation exceeds layout size or primitive cap"
+        .NonFinite => "Non-finite geometry encountered during layout"
+    }
+}
+
+/// Format a `math.tex.Error` into `(title, message, preview)` for structured diagnostic cards.
+pub fn format_latex_error(source: str, parsed_src: str, err: math.tex.Error) -> (str, str, str) {
+    let preview = make_snippet_preview(source, 6u64, 360u64)
+    match err {
+        .Parse { error } => {
+            let title = parse_error_title(error.kind)
+            let desc = parse_error_kind_desc(error.kind)
+            let (line, col) = offset_to_line_col(parsed_src, error.offset)
+            let tok = extract_offending_token(parsed_src, error.offset)
+            let msg = if tok.is_empty() {
+                "Line $line, col $col: $desc."
+            } else {
+                "Line $line, col $col: $desc near '$tok'."
+            }
+            (move title, move msg, move preview)
+        }
+        .Layout { error } => {
+            let desc = layout_error_desc(error.kind)
+            ("LaTeX Layout Error", "$desc.", move preview)
+        }
+    }
+}

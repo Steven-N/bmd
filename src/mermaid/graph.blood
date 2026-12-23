@@ -1,0 +1,924 @@
+namespace bmd
+
+// ============================================================================
+// Unified Mermaid Graph IR, Flowchart Adapter, Cycle Breaking, Compound
+// Bitset-Accelerated Ranking & 2D Subgraph Separation
+// ============================================================================
+
+priv struct MmdGraphNode {
+    key: str
+    label: str
+    shape: mermaid.NodeShape
+    subgraph: Option<u64>
+    style: mermaid.NodeStyle
+    fill_role: MmdColorRole = .NodeFill
+    border_role: MmdColorRole = .NodeBorder
+}
+
+priv struct MmdGraphEdge {
+    from: u64
+    to: u64
+    from_sub: Option<u64>
+    to_sub: Option<u64>
+    line: mermaid.EdgeLine
+    head_from: mermaid.ArrowHead
+    head_to: mermaid.ArrowHead
+    label: str
+    minlen: u8
+}
+
+priv struct MmdGraphSub {
+    key: str
+    title: str
+    parent: Option<u64>
+    style: mermaid.NodeStyle
+}
+
+priv struct MmdGraph {
+    dir: mermaid.Dir
+    title: Option<str>
+    nodes: Vec<MmdGraphNode>
+    edges: Vec<MmdGraphEdge>
+    subgraphs: Vec<MmdGraphSub>
+}
+
+// --- Convert parsed `mermaid.Flowchart` into `MmdGraph` with resolved styles ---
+
+priv fn mmd_resolve_class_style(
+    chart: mermaid.Flowchart,
+    cls_map: Map<str, u64>,
+    classes: Vec<str>,
+    inline_st: mermaid.NodeStyle,
+    apply_default: bool,
+) -> mermaid.NodeStyle {
+    let acc = mermaid.NodeStyle {}
+    if classes.is_empty() && apply_default {
+        if cls_map.get_cloned_str("default") is .Some(di) {
+            if chart.classes.get_view(mermaid.ClassId.of(di)) is .Some(cd) {
+                acc = mermaid.NodeStyle.merge(acc, cd.style)
+            }
+        }
+    } else {
+        for ci in 0u64..classes.len() {
+            if cls_map.get_cloned_str(classes[ci]) is .Some(di) {
+                if chart.classes.get_view(mermaid.ClassId.of(di)) is .Some(cd) {
+                    acc = mermaid.NodeStyle.merge(acc, cd.style)
+                }
+            }
+        }
+    }
+    mermaid.NodeStyle.merge(acc, inline_st)
+}
+
+priv fn mmd_graph_from_flowchart(chart: mermaid.Flowchart) -> MmdGraph {
+    let has_classes = !chart.classes.is_empty()
+    let cls_map = Map.new<str, u64>()
+    if has_classes {
+        for ci in 0u64..chart.classes.len() {
+            if chart.classes.get_view(mermaid.ClassId.of(ci)) is .Some(cd) {
+                cls_map.insert(cd.name.clone(), ci)
+            }
+        }
+    }
+    let nodes = Vec.with_capacity<MmdGraphNode>(chart.nodes.len())
+    for i in 0u64..chart.nodes.len() {
+        let nd = chart.nodes.at(mermaid.NodeId.of(i))
+        let st = if has_classes {
+            mmd_resolve_class_style(chart, cls_map, nd.classes, nd.style, true)
+        } else {
+            nd.style
+        }
+        let sub: Option<u64> = match nd.subgraph {
+            .Some(sid) => .Some(sid.index())
+            .None => .None
+        }
+        nodes.push(MmdGraphNode {
+            key: nd.key.clone()
+            label: nd.label.clone()
+            shape: nd.shape
+            subgraph: sub
+            style: move st
+        })
+    }
+    let subgraphs = Vec.with_capacity<MmdGraphSub>(chart.subgraphs.len())
+    for i in 0u64..chart.subgraphs.len() {
+        let sg = chart.subgraphs.at(mermaid.SubgraphId.of(i))
+        let st = if has_classes {
+            mmd_resolve_class_style(chart, cls_map, sg.classes, sg.style, false)
+        } else {
+            sg.style
+        }
+        let par: Option<u64> = match sg.parent {
+            .Some(pid) => .Some(pid.index())
+            .None => .None
+        }
+        subgraphs.push(MmdGraphSub {
+            key: sg.key.clone()
+            title: sg.title.clone()
+            parent: par
+            style: move st
+        })
+    }
+    let edges = Vec.with_capacity<MmdGraphEdge>(chart.edges.len())
+    for i in 0u64..chart.edges.len() {
+        let e = chart.edges.at(mermaid.EdgeId.of(i))
+        let fs: Option<u64> = match e.from_subgraph {
+            .Some(sid) => .Some(sid.index())
+            .None => .None
+        }
+        let ts: Option<u64> = match e.to_subgraph {
+            .Some(sid) => .Some(sid.index())
+            .None => .None
+        }
+        let lbl = match e.label {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        edges.push(MmdGraphEdge {
+            from: e.from.index()
+            to: e.to.index()
+            from_sub: fs
+            to_sub: ts
+            line: e.line
+            head_from: e.head_from
+            head_to: e.head_to
+            label: move lbl
+            minlen: if e.minlen < 1u8 { 1u8 } else { e.minlen }
+        })
+    }
+    MmdGraph {
+        dir: chart.dir
+        title: chart.title.clone()
+        nodes: move nodes
+        edges: move edges
+        subgraphs: move subgraphs
+    }
+}
+
+// --- Subgraph tree helpers ---
+
+priv fn mmd_sub_ancestors(n_subs: u64, parents: [Option<u64>]) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u64>) {
+    let enter = Vec.filled<u32>(n_subs, 0u32)
+    let exit_v = Vec.filled<u32>(n_subs, 0u32)
+    let depth = Vec.filled<u32>(n_subs, 1u32)
+    let order = Vec.with_capacity<u64>(n_subs)
+    if n_subs == 0u64 { return (move enter, move exit_v, move depth, move order) }
+    let children = Vec.with_capacity<Vec<u64>>(n_subs)
+    for _ in 0u64..n_subs { children.push(Vec.new<u64>()) }
+    let roots = Vec.new<u64>()
+    for i in 0u64..n_subs {
+        if parents[i] is .Some(pi) && pi < n_subs {
+            children[pi].push(i)
+        } else {
+            roots.push(i)
+        }
+    }
+    let timer: u32 = 0u32
+    let stk_u = Vec.new<u64>()
+    let stk_k = Vec.new<u64>()
+    for ri in 0u64..roots.len() {
+        let root = roots[ri]
+        enter[root] = timer
+        timer = timer + 1u32
+        depth[root] = 1u32
+        order.push(root)
+        stk_u.push(root)
+        stk_k.push(0u64)
+        while !stk_u.is_empty() {
+            let top = stk_u.len() - 1u64
+            let u = stk_u[top]
+            let k = stk_k[top]
+            if k >= children[u].len() {
+                exit_v[u] = timer - 1u32
+                let _ = stk_u.try_pop()
+                let _ = stk_k.try_pop()
+            } else {
+                stk_k[top] = k + 1u64
+                let ch = children[u][k]
+                enter[ch] = timer
+                timer = timer + 1u32
+                depth[ch] = depth[u] + 1u32
+                order.push(ch)
+                stk_u.push(ch)
+                stk_k.push(0u64)
+            }
+        }
+    }
+    (move enter, move exit_v, move depth, move order)
+}
+
+@inline
+priv fn mmd_sub_contains(enter: [u32], exit_v: [u32], anc: u64, desc: u64) -> bool {
+    if anc >= enter.len() || desc >= enter.len() { return false }
+    enter[desc] >= enter[anc] && exit_v[desc] <= exit_v[anc]
+}
+
+priv fn mmd_sub_lca_branch(
+    sa: Option<u64>,
+    sb: Option<u64>,
+    parents: [Option<u64>],
+    enter: [u32],
+    exit_v: [u32],
+) -> (Option<u64>, Option<u64>) {
+    // Returns highest distinct ancestor clusters (ca, cb) under LCA(sa, sb).
+    match (sa, sb) {
+        (.None, .None) => (.None, .None)
+        (.Some(a), .None) => {
+            let cur = a
+            let guard: u64 = 0u64
+            while guard < 64u64 {
+                if parents[cur] is .Some(p) && p < parents.len() {
+                    cur = p
+                    guard = guard + 1u64
+                } else {
+                    break
+                }
+            }
+            (.Some(cur), .None)
+        }
+        (.None, .Some(b)) => {
+            let cur = b
+            let guard: u64 = 0u64
+            while guard < 64u64 {
+                if parents[cur] is .Some(p) && p < parents.len() {
+                    cur = p
+                    guard = guard + 1u64
+                } else {
+                    break
+                }
+            }
+            (.None, .Some(cur))
+        }
+        (.Some(a), .Some(b)) => {
+            if a == b { return (.None, .None) }
+            if mmd_sub_contains(enter, exit_v, a, b) {
+                let cur = b
+                let guard: u64 = 0u64
+                while guard < 64u64 {
+                    if parents[cur] is .Some(p) && p != a && p < parents.len() {
+                        cur = p
+                        guard = guard + 1u64
+                    } else {
+                        break
+                    }
+                }
+                return (.None, .Some(cur))
+            }
+            if mmd_sub_contains(enter, exit_v, b, a) {
+                let cur = a
+                let guard: u64 = 0u64
+                while guard < 64u64 {
+                    if parents[cur] is .Some(p) && p != b && p < parents.len() {
+                        cur = p
+                        guard = guard + 1u64
+                    } else {
+                        break
+                    }
+                }
+                return (.Some(cur), .None)
+            }
+            let ca = a
+            let g1: u64 = 0u64
+            while g1 < 64u64 {
+                if parents[ca] is .Some(pa) && pa < parents.len() {
+                    if mmd_sub_contains(enter, exit_v, pa, b) { break }
+                    ca = pa
+                    g1 = g1 + 1u64
+                } else {
+                    break
+                }
+            }
+            let lca = parents[ca]
+            let cb = b
+            let g2: u64 = 0u64
+            while g2 < 64u64 {
+                if parents[cb] is .Some(pb) && pb < parents.len() {
+                    let hit = match lca {
+                        .Some(l) => pb == l
+                        .None => false
+                    }
+                    if hit { break }
+                    cb = pb
+                    g2 = g2 + 1u64
+                } else {
+                    break
+                }
+            }
+            (.Some(ca), .Some(cb))
+        }
+    }
+}
+
+// --- Graph cycle breaking & compound cluster-respecting ranking ---
+
+@inline(never)
+@overflow(wrap)
+priv fn mmd_break_cycles(n: u64, edges: [MmdGraphEdge], active: [bool]) -> Vec<bool> {
+    let ne = edges.len()
+    let rev = Vec.filled<bool>(ne, false)
+    if n == 0u64 || ne == 0u64 { return rev }
+    let outdeg = Vec.filled<u32>(n, 0u32)
+    let indeg = Vec.filled<u32>(n, 0u32)
+    let total_e: u64 = 0u64
+    for ei in 0u64..ne {
+        if !active[ei] { continue }
+        let u = edges[ei].from
+        let v = edges[ei].to
+        if u < n && v < n && u != v {
+            outdeg[u] = outdeg[u] + 1u32
+            indeg[v] = indeg[v] + 1u32
+            total_e = total_e + 1u64
+        }
+    }
+    if total_e == 0u64 { return rev }
+    let head = Vec.with_capacity<u32>(n + 1u64)
+    let acc: u32 = 0u32
+    for u in 0u64..n {
+        head.push(acc)
+        acc = acc + outdeg[u]
+        outdeg[u] = 0u32
+    }
+    head.push(acc)
+    let adj_ei = Vec.filled<u64>(total_e, 0u64)
+    for ei in 0u64..ne {
+        if !active[ei] { continue }
+        let u = edges[ei].from
+        let v = edges[ei].to
+        if u < n && v < n && u != v {
+            let slot = (head[u] + outdeg[u]).to_u64()
+            adj_ei[slot] = ei
+            outdeg[u] = outdeg[u] + 1u32
+        }
+    }
+    let state = Vec.filled<u8>(n, 0u8)
+    let stk_u = Vec.with_capacity<u64>(n)
+    let stk_k = Vec.with_capacity<u32>(n)
+    // Visit source nodes (indeg == 0) first so natural top-down roots stay unreversed.
+    for pass in 0u64..2u64 {
+        for root in 0u64..n {
+            if state[root] != 0u8 { continue }
+            if pass == 0u64 && indeg[root] != 0u32 { continue }
+            state[root] = 1u8
+            stk_u.push(root)
+            stk_k.push(head[root])
+            while !stk_u.is_empty() {
+                let top = stk_u.len() - 1u64
+                let u = stk_u[top]
+                let k = stk_k[top]
+                if k >= head[u + 1u64] {
+                    let _ = stk_u.try_pop()
+                    let _ = stk_k.try_pop()
+                    state[u] = 2u8
+                } else {
+                    stk_k[top] = k + 1u32
+                    let ei = adj_ei[k.to_u64()]
+                    let v = edges[ei].to
+                    if state[v] == 1u8 {
+                        rev[ei] = true
+                    } else if state[v] == 0u8 {
+                        state[v] = 1u8
+                        stk_u.push(v)
+                        stk_k.push(head[v])
+                    }
+                }
+            }
+        }
+    }
+    rev
+}
+
+@overflow(wrap)
+priv fn mmd_dag_can_reach(adj: [Vec<u64>], start: u64, target: u64, mut seen: Vec<u32>, mut q: Vec<u64>, tick: u32) -> bool {
+    if start == target { return true }
+    q.clear()
+    q.push(start)
+    seen[start] = tick
+    let qi: u64 = 0u64
+    while qi < q.len() {
+        let u = q[qi]
+        qi = qi + 1u64
+        let nbs = adj[u].view_of()
+        for k in 0u64..nbs.len() {
+            let v = nbs[k]
+            if v == target { return true }
+            if seen[v] != tick {
+                seen[v] = tick
+                q.push(v)
+            }
+        }
+    }
+    false
+}
+
+/// Fast O(V + E) CSR longest-path ranking when a graph has no subgraphs.
+@overflow(wrap)
+priv fn mmd_rank_dag_fast(
+    n_nodes: u64,
+    edges: [MmdGraphEdge],
+    active: [bool],
+    reversed: [bool],
+) -> (Vec<u32>, u32) {
+    let outdeg = Vec.filled<u32>(n_nodes, 0u32)
+    let indeg = Vec.filled<u32>(n_nodes, 0u32)
+    let total_e: u64 = 0u64
+    for ei in 0u64..edges.len() {
+        if !active[ei] { continue }
+        let e = edges[ei]
+        let cu = if reversed[ei] { e.to } else { e.from }
+        let cv = if reversed[ei] { e.from } else { e.to }
+        if cu < n_nodes && cv < n_nodes && cu != cv {
+            outdeg[cu] = outdeg[cu] + 1u32
+            indeg[cv] = indeg[cv] + 1u32
+            total_e = total_e + 1u64
+        }
+    }
+    let head = Vec.with_capacity<u32>(n_nodes + 1u64)
+    let acc: u32 = 0u32
+    for u in 0u64..n_nodes {
+        head.push(acc)
+        acc = acc + outdeg[u]
+        outdeg[u] = 0u32
+    }
+    head.push(acc)
+    let adj_to = Vec.filled<u64>(total_e, 0u64)
+    let adj_w = Vec.filled<u32>(total_e, 0u32)
+    for ei in 0u64..edges.len() {
+        if !active[ei] { continue }
+        let e = edges[ei]
+        let cu = if reversed[ei] { e.to } else { e.from }
+        let cv = if reversed[ei] { e.from } else { e.to }
+        if cu < n_nodes && cv < n_nodes && cu != cv {
+            let slot = (head[cu] + outdeg[cu]).to_u64()
+            adj_to[slot] = cv
+            adj_w[slot] = e.minlen.to_u32()
+            outdeg[cu] = outdeg[cu] + 1u32
+        }
+    }
+    let queue = Vec.with_capacity<u64>(n_nodes)
+    for u in 0u64..n_nodes {
+        if indeg[u] == 0u32 { queue.push(u) }
+    }
+    let node_ranks = Vec.filled<u32>(n_nodes, 0u32)
+    let max_rank: u32 = 0u32
+    let qh: u64 = 0u64
+    while qh < queue.len() {
+        let u = queue[qh]
+        qh = qh + 1u64
+        let ru = node_ranks[u]
+        if ru > max_rank { max_rank = ru }
+        let s0 = head[u].to_u64()
+        let s1 = head[u + 1u64].to_u64()
+        for k in s0..s1 {
+            let v = adj_to[k]
+            let cand = ru + adj_w[k]
+            if cand > node_ranks[v] { node_ranks[v] = cand }
+            if indeg[v] > 0u32 {
+                indeg[v] = indeg[v] - 1u32
+                if indeg[v] == 0u32 { queue.push(v) }
+            }
+        }
+    }
+    (move node_ranks, max_rank)
+}
+
+@inline
+@overflow(wrap)
+priv fn mmd_reach_has(reach: [u64], u: u64, v: u64) -> bool {
+    (reach[u * 4u64 + (v >> 6u64)] & (1u64 << (v & 63u64))) != 0u64
+}
+
+/// Update 256-bit DAG transitive closure after adding acyclic edge `cu -> cv`.
+@overflow(wrap)
+priv fn mmd_reach_add_edge(mut reach: Vec<u64>, total: u64, cu: u64, cv: u64) {
+    if (reach[cu * 4u64 + (cv >> 6u64)] & (1u64 << (cv & 63u64))) != 0u64 {
+        return
+    }
+    let cv_b = cv * 4u64
+    let r0 = reach[cv_b]
+    let r1 = reach[cv_b + 1u64]
+    let r2 = reach[cv_b + 2u64]
+    let r3 = reach[cv_b + 3u64]
+    let cu_w = cu >> 6u64
+    let cu_bit = 1u64 << (cu & 63u64)
+    let n_words = (total + 63u64) >> 6u64
+    for x in 0u64..total {
+        let xb = x * 4u64
+        if (reach[xb + cu_w] & cu_bit) != 0u64 {
+            reach[xb] = reach[xb] | r0
+            if n_words > 1u64 { reach[xb + 1u64] = reach[xb + 1u64] | r1 }
+            if n_words > 2u64 { reach[xb + 2u64] = reach[xb + 2u64] | r2 }
+            if n_words > 3u64 { reach[xb + 3u64] = reach[xb + 3u64] | r3 }
+        }
+    }
+}
+
+/// Precompute 256-bit reachability table (4 x u64 per vertex) in reverse topological order in O(V*E/64).
+@overflow(wrap)
+priv fn mmd_bitset_init_reach(total: u64, adj_to: [Vec<u64>]) -> Vec<u64> {
+    let reach = Vec.filled<u64>(total * 4u64, 0u64)
+    let n_words = (total + 63u64) >> 6u64
+    let indeg = Vec.filled<u32>(total, 0u32)
+    for u in 0u64..total {
+        reach[u * 4u64 + (u >> 6u64)] = 1u64 << (u & 63u64)
+        let ato = adj_to[u].view_of()
+        for k in 0u64..ato.len() {
+            let v = ato[k]
+            if v < total {
+                indeg[v] = indeg[v] + 1u32
+            }
+        }
+    }
+    let order = Vec.with_capacity<u64>(total)
+    for u in 0u64..total {
+        if indeg[u] == 0u32 { order.push(u) }
+    }
+    let qh: u64 = 0u64
+    while qh < order.len() {
+        let u = order[qh]
+        qh = qh + 1u64
+        let ato = adj_to[u].view_of()
+        for k in 0u64..ato.len() {
+            let v = ato[k]
+            if v < total && indeg[v] > 0u32 {
+                indeg[v] = indeg[v] - 1u32
+                if indeg[v] == 0u32 { order.push(v) }
+            }
+        }
+    }
+    let oi = order.len()
+    while oi > 0u64 {
+        oi = oi - 1u64
+        let u = order[oi]
+        let ub = u * 4u64
+        let ato = adj_to[u].view_of()
+        for k in 0u64..ato.len() {
+            let v = ato[k]
+            if v < total {
+                let vb = v * 4u64
+                reach[ub] = reach[ub] | reach[vb]
+                if n_words > 1u64 { reach[ub + 1u64] = reach[ub + 1u64] | reach[vb + 1u64] }
+                if n_words > 2u64 { reach[ub + 2u64] = reach[ub + 2u64] | reach[vb + 2u64] }
+                if n_words > 3u64 { reach[ub + 3u64] = reach[ub + 3u64] | reach[vb + 3u64] }
+            }
+        }
+    }
+    reach
+}
+
+@overflow(wrap)
+priv fn mmd_try_add_compound_edge(
+    cu: u64,
+    cv: u64,
+    w: u32,
+    total: u64,
+    use_bitset: bool,
+    mut adj_to: Vec<Vec<u64>>,
+    mut adj_w: Vec<Vec<u32>>,
+    mut reach: Vec<u64>,
+    mut seen: Vec<u32>,
+    mut bfs_q: Vec<u64>,
+    mut tick: u32,
+) {
+    if cu >= total || cv >= total || cu == cv { return }
+    if use_bitset {
+        if mmd_reach_has(reach.view_of(), cv, cu) { return }
+        adj_to[cu].push(cv)
+        adj_w[cu].push(w)
+        mmd_reach_add_edge(mut reach, total, cu, cv)
+    } else {
+        tick = tick + 1u32
+        if !mmd_dag_can_reach(adj_to.view_of(), cv, cu, mut seen, mut bfs_q, tick) {
+            adj_to[cu].push(cv)
+            adj_w[cu].push(w)
+        }
+    }
+}
+
+/// Kahn longest-path rank assignment over the compound DAG, projecting out real-node ranks.
+@overflow(wrap)
+priv fn mmd_topo_longest_path(
+    total: u64,
+    n_nodes: u64,
+    adj_to: [Vec<u64>],
+    adj_w: [Vec<u32>],
+) -> (Vec<u32>, u32) {
+    let indeg = Vec.filled<u32>(total, 0u32)
+    for u in 0u64..total {
+        let ato = adj_to[u].view_of()
+        for k in 0u64..ato.len() {
+            indeg[ato[k]] = indeg[ato[k]] + 1u32
+        }
+    }
+    let queue = Vec.with_capacity<u64>(total)
+    for u in 0u64..total {
+        if indeg[u] == 0u32 { queue.push(u) }
+    }
+    let all_ranks = Vec.filled<u32>(total, 0u32)
+    let qh: u64 = 0u64
+    while qh < queue.len() {
+        let u = queue[qh]
+        qh = qh + 1u64
+        let ru = all_ranks[u]
+        let ato = adj_to[u].view_of()
+        let aw = adj_w[u].view_of()
+        for k in 0u64..ato.len() {
+            let v = ato[k]
+            let cand = ru + aw[k]
+            if cand > all_ranks[v] { all_ranks[v] = cand }
+            if indeg[v] > 0u32 {
+                indeg[v] = indeg[v] - 1u32
+                if indeg[v] == 0u32 { queue.push(v) }
+            }
+        }
+    }
+    let node_ranks = Vec.with_capacity<u32>(n_nodes)
+    let max_rank: u32 = 0u32
+    for i in 0u64..n_nodes {
+        let r = all_ranks[i]
+        if r > max_rank { max_rank = r }
+        node_ranks.push(r)
+    }
+    (move node_ranks, max_rank)
+}
+
+/// Assigns ranks respecting BOTH node edges and acyclic inter-subgraph dependencies,
+/// so cascaded subgraphs (like Auth -> Core -> Storage) stack in strictly disjoint bands.
+@inline(never)
+@overflow(wrap)
+priv fn mmd_assign_compound_ranks(
+    n_nodes: u64,
+    n_subs: u64,
+    node_sub: [Option<u64>],
+    sub_parent: [Option<u64>],
+    sub_enter: [u32],
+    sub_exit: [u32],
+    edges: [MmdGraphEdge],
+    active: [bool],
+    reversed: [bool],
+) -> (Vec<u32>, u32) {
+    if n_subs == 0u64 {
+        return mmd_rank_dag_fast(n_nodes, edges, active, reversed)
+    }
+
+    let sub_in_base = n_nodes
+    let sub_out_base = n_nodes + n_subs
+    let total = n_nodes + n_subs * 2u64
+    let adj_to = Vec.with_capacity<Vec<u64>>(total)
+    let adj_w = Vec.with_capacity<Vec<u32>>(total)
+    for _ in 0u64..total {
+        adj_to.push(Vec.new<u64>())
+        adj_w.push(Vec.new<u32>())
+    }
+
+    // 1. Subgraph containment constraints (weight 0).
+    for ni in 0u64..n_nodes {
+        if node_sub[ni] is .Some(si) && si < n_subs {
+            adj_to[sub_in_base + si].push(ni)
+            adj_w[sub_in_base + si].push(0u32)
+            adj_to[ni].push(sub_out_base + si)
+            adj_w[ni].push(0u32)
+        }
+    }
+    for si in 0u64..n_subs {
+        if sub_parent[si] is .Some(pi) && pi < n_subs {
+            adj_to[sub_in_base + pi].push(sub_in_base + si)
+            adj_w[sub_in_base + pi].push(0u32)
+            adj_to[sub_out_base + si].push(sub_out_base + pi)
+            adj_w[sub_out_base + si].push(0u32)
+        }
+    }
+
+    // Precompute O(V*E/64) bitset reachability for <= 256 compound nodes; fall back to BFS above 256.
+    let use_bitset = total <= 256u64
+    let reach = if use_bitset { mmd_bitset_init_reach(total, adj_to.view_of()) } else { Vec.new<u64>() }
+    let seen = if use_bitset { Vec.new<u32>() } else { Vec.filled<u32>(total, 0u32) }
+    let bfs_q = if use_bitset { Vec.new<u64>() } else { Vec.with_capacity<u64>(total) }
+    let tick: u32 = 1u32
+
+    // 2. Direct node/subgraph edges + collect cluster ordering votes & boundary constraints.
+    let votes = Map.new<u64, u32>()
+    let pair_list = Vec.new<(u64, u64)>()
+    let border_constraints = Vec.new<(u64, u64)>()
+
+    for ei in 0u64..edges.len() {
+        if !active[ei] { continue }
+        let e = edges[ei]
+        let u_raw = if reversed[ei] { e.to } else { e.from }
+        let v_raw = if reversed[ei] { e.from } else { e.to }
+        let f_sub = if reversed[ei] { e.to_sub } else { e.from_sub }
+        let t_sub = if reversed[ei] { e.from_sub } else { e.to_sub }
+        let w = e.minlen.to_u32()
+
+        let cu = match f_sub {
+            .Some(fs) => if fs < n_subs { sub_out_base + fs } else { u_raw }
+            .None => u_raw
+        }
+        let cv = match t_sub {
+            .Some(ts) => if ts < n_subs { sub_in_base + ts } else { v_raw }
+            .None => v_raw
+        }
+        mmd_try_add_compound_edge(
+            cu, cv, w, total, use_bitset,
+            mut adj_to, mut adj_w, mut reach, mut seen, mut bfs_q, mut tick,
+        )
+        if f_sub is .None && t_sub is .None && u_raw < n_nodes && v_raw < n_nodes {
+            let (ca, cb) = mmd_sub_lca_branch(node_sub[u_raw], node_sub[v_raw], sub_parent, sub_enter, sub_exit)
+            match (ca, cb) {
+                (.Some(a), .Some(b)) => {
+                    let pk = (a << 32u64) | (b & 0xffffffffu64)
+                    if !(votes.contains(pk)) {
+                        pair_list.push((a, b))
+                    }
+                    let _: u64 = votes.update_or_insert(pk, { => 1u32 }, { mut c: u32 => c = c + 1u32 })
+                }
+                (.None, .Some(b)) => {
+                    border_constraints.push((u_raw, sub_in_base + b))
+                }
+                (.Some(a), .None) => {
+                    border_constraints.push((sub_out_base + a, v_raw))
+                }
+                (.None, .None) => ()
+            }
+        }
+    }
+
+    // 3. Add acyclic inter-cluster ordering constraints (`sub_out[a] -> sub_in[b]`, weight 1)
+    //    for every cluster pair with strictly dominant forward direction.
+    for pi in 0u64..pair_list.len() {
+        let (a, b) = pair_list[pi]
+        let fwd = votes.get_cloned((a << 32u64) | (b & 0xffffffffu64)) ?? 0u32
+        let bwd = votes.get_cloned((b << 32u64) | (a & 0xffffffffu64)) ?? 0u32
+        if fwd > bwd {
+            mmd_try_add_compound_edge(
+                sub_out_base + a, sub_in_base + b, 1u32, total, use_bitset,
+                mut adj_to, mut adj_w, mut reach, mut seen, mut bfs_q, mut tick,
+            )
+        }
+    }
+
+    // 4. Add outside-to-cluster / cluster-to-outside boundary constraints when acyclic.
+    for bi in 0u64..border_constraints.len() {
+        let (cu, cv) = border_constraints[bi]
+        mmd_try_add_compound_edge(
+            cu, cv, 1u32, total, use_bitset,
+            mut adj_to, mut adj_w, mut reach, mut seen, mut bfs_q, mut tick,
+        )
+    }
+
+    // 5. Kahn longest-path ranking over the compound DAG.
+    mmd_topo_longest_path(total, n_nodes, adj_to.view_of(), adj_w.view_of())
+}
+
+// --- Guaranteed 2D non-overlapping subgraph separation fixpoint ---
+
+@inline(never)
+@overflow(wrap)
+priv fn mmd_separate_subgraphs(
+    n_subs: u64,
+    n_vn: u64,
+    num_layers: u64,
+    horiz: bool,
+    sub_pad_x: f32,
+    sub_pad_top: f32,
+    sub_pad_bot: f32,
+    cluster_sep: f32,
+    sub_parent: [Option<u64>],
+    sub_enter: [u32],
+    sub_exit: [u32],
+    sub_order: [u64],
+    sub_title_w: [f32],
+    s_has_r: [bool],
+    s_min_r: [u32],
+    s_max_r: [u32],
+    vnodes: [MmdVNode],
+    layers: [Vec<u64>],
+    gaps: [Vec<f32>],
+    mut vx: Vec<f32>,
+) {
+    let b_has = Vec.filled<bool>(n_subs, false)
+    let b_lo = Vec.filled<f32>(n_subs, 0.0f32)
+    let b_hi = Vec.filled<f32>(n_subs, 0.0f32)
+    let max_iters = n_subs * 2u64 + 10u64
+    for _ in 0u64..max_iters {
+        for si in 0u64..n_subs { b_has[si] = false }
+        for vi in 0u64..n_vn {
+            if vnodes[vi].sub is .Some(si) && si < n_subs {
+                let lo = vx[vi]
+                let hi = vx[vi] + vnodes[vi].along
+                if !b_has[si] || lo < b_lo[si] { b_lo[si] = lo }
+                if !b_has[si] || hi > b_hi[si] { b_hi[si] = hi }
+                b_has[si] = true
+            }
+        }
+        let oi = sub_order.len()
+        while oi > 0u64 {
+            oi = oi - 1u64
+            let si = sub_order[oi]
+            if !b_has[si] { continue }
+            let pad_a = if horiz { sub_pad_top } else { sub_pad_x }
+            let pad_b = if horiz { sub_pad_bot } else { sub_pad_x }
+            let lo = b_lo[si] - pad_a
+            let hi = b_hi[si] + pad_b
+            if !horiz && sub_title_w[si] > 0.0 {
+                let min_w = sub_title_w[si] + 36.0
+                if hi - lo < min_w {
+                    let extra = (min_w - (hi - lo)) * 0.5
+                    lo = lo - extra
+                    hi = hi + extra
+                }
+            }
+            b_lo[si] = lo
+            b_hi[si] = hi
+            if sub_parent[si] is .Some(pi) && pi < n_subs {
+                if !b_has[pi] || lo < b_lo[pi] { b_lo[pi] = lo }
+                if !b_has[pi] || hi > b_hi[pi] { b_hi[pi] = hi }
+                b_has[pi] = true
+            }
+        }
+
+        let changed = false
+        for sa in 0u64..n_subs {
+            if !b_has[sa] || !s_has_r[sa] { continue }
+            for sb in (sa + 1u64)..n_subs {
+                if !b_has[sb] || !s_has_r[sb] { continue }
+                if mmd_sub_contains(sub_enter, sub_exit, sa, sb)
+                    || mmd_sub_contains(sub_enter, sub_exit, sb, sa)
+                {
+                    continue
+                }
+                let ranks_overlap = s_min_r[sa] <= s_max_r[sb] && s_min_r[sb] <= s_max_r[sa]
+                if !ranks_overlap { continue }
+                if b_lo[sa] < b_hi[sb] + cluster_sep && b_lo[sb] < b_hi[sa] + cluster_sep {
+                    let ca = (b_lo[sa] + b_hi[sa]) * 0.5
+                    let cb = (b_lo[sb] + b_hi[sb]) * 0.5
+                    let left_s = if ca <= cb { sa } else { sb }
+                    let right_s = if ca <= cb { sb } else { sa }
+                    let delta = (b_hi[left_s] + cluster_sep) - b_lo[right_s]
+                    if delta > 0.1 {
+                        for vi in 0u64..n_vn {
+                            if vnodes[vi].sub is .Some(vs) && mmd_sub_contains(sub_enter, sub_exit, right_s, vs) {
+                                vx[vi] = vx[vi] + delta
+                            }
+                        }
+                        b_lo[right_s] = b_lo[right_s] + delta
+                        b_hi[right_s] = b_hi[right_s] + delta
+                        changed = true
+                    }
+                }
+            }
+        }
+        for si in 0u64..n_subs {
+            if !b_has[si] || !s_has_r[si] { continue }
+            for vi in 0u64..n_vn {
+                if vnodes[vi].real_idx is .None { continue }
+                let vr = vnodes[vi].rank
+                if vr < s_min_r[si] || vr > s_max_r[si] { continue }
+                let inside = if vnodes[vi].sub is .Some(vs) {
+                    mmd_sub_contains(sub_enter, sub_exit, si, vs)
+                } else {
+                    false
+                }
+                if inside { continue }
+                let vlo = vx[vi]
+                let vhi = vx[vi] + vnodes[vi].along
+                if vlo < b_hi[si] + cluster_sep && b_lo[si] < vhi + cluster_sep {
+                    let vc = (vlo + vhi) * 0.5
+                    let sc = (b_lo[si] + b_hi[si]) * 0.5
+                    if vc < sc {
+                        let delta = (vhi + cluster_sep) - b_lo[si]
+                        if delta > 0.1 {
+                            for mj in 0u64..n_vn {
+                                if vnodes[mj].sub is .Some(ms) && mmd_sub_contains(sub_enter, sub_exit, si, ms) {
+                                    vx[mj] = vx[mj] + delta
+                                }
+                            }
+                            b_lo[si] = b_lo[si] + delta
+                            b_hi[si] = b_hi[si] + delta
+                            changed = true
+                        }
+                    } else {
+                        let need = b_hi[si] + cluster_sep
+                        if vx[vi] + 0.1 < need {
+                            vx[vi] = need
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        for r in 0u64..num_layers {
+            let lr = layers[r].view_of()
+            let gr = gaps[r].view_of()
+            for k in 1u64..lr.len() {
+                let prev_vn = lr[k - 1u64]
+                let cur_vn = lr[k]
+                let min_x = vx[prev_vn] + vnodes[prev_vn].along + gr[k]
+                if vx[cur_vn] + 0.1 < min_x {
+                    vx[cur_vn] = min_x
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+}

@@ -1,0 +1,405 @@
+namespace bmd
+
+// ============================================================================
+// YAML Frontmatter (`--- ... ---` / `...` at byte 0 with BOM/CRLF/CR)
+// ============================================================================
+
+pub struct FrontmatterEntry {
+    pub key: str
+    pub value: str
+    pub items: Vec<str>
+}
+
+pub struct Frontmatter {
+    pub raw: str
+    pub entries: Vec<FrontmatterEntry>
+    pub title: Option<str>
+}
+
+priv struct SplitFrontmatter {
+    priv fm: Option<Frontmatter>
+    priv body_start: u64
+}
+
+priv const MAX_FRONTMATTER_BYTES: u64 = 65_536u64
+
+@inline
+@overflow(wrap)
+priv fn is_fm_closing_line(b: [u8], lo: u64, hi: u64) -> bool {
+    if hi - lo < 3u64 { return false }
+    let is_dash = b[lo] == '-' && b[lo + 1u64] == '-' && b[lo + 2u64] == '-'
+    let is_dot = b[lo] == '.' && b[lo + 1u64] == '.' && b[lo + 2u64] == '.'
+    if !is_dash && !is_dot { return false }
+    for i in (lo + 3u64)..hi {
+        if !ascii_is_hws(b[i]) { return false }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn strip_yaml_inline_comment(b: [u8], lo: u64, hi: u64) -> u64 {
+    let in_sq = false
+    let in_dq = false
+    let i = lo
+    while i < hi {
+        let c = b[i]
+        if in_dq {
+            if c == '\\' && i + 1u64 < hi {
+                i = i + 2u64
+                continue
+            }
+            if c == '"' { in_dq = false }
+        } else if in_sq {
+            if c == '\'' {
+                if i + 1u64 < hi && b[i + 1u64] == '\'' {
+                    i = i + 2u64
+                    continue
+                }
+                in_sq = false
+            }
+        } else {
+            if c == '"' {
+                in_dq = true
+            } else if c == '\'' {
+                in_sq = true
+            } else if c == '#' && i > lo && ascii_is_hws(b[i - 1u64]) {
+                return i
+            }
+        }
+        i = i + 1u64
+    }
+    hi
+}
+
+@overflow(wrap)
+priv fn unquote_yaml_scalar(b: [u8], lo_in: u64, hi_in: u64) -> str {
+    let (lo, hi) = ascii_trim_hws_bounds(b, lo_in, hi_in)
+    if lo >= hi { return "" }
+    if hi - lo >= 2u64 && b[lo] == '"' && b[hi - 1u64] == '"' {
+        let out = std.bytes.Bytes.with_capacity(hi - lo)
+        let i = lo + 1u64
+        let end = hi - 1u64
+        while i < end {
+            if b[i] == '\\' && i + 1u64 < end {
+                let nxt = b[i + 1u64]
+                if nxt == '"' { out.push_byte('"') }
+                else if nxt == '\\' { out.push_byte('\\') }
+                else if nxt == 'n' { out.push_byte('\n') }
+                else if nxt == 't' { out.push_byte('\t') }
+                else if nxt == 'r' { out.push_byte('\r') }
+                else {
+                    out.push_byte('\\')
+                    out.push_byte(nxt)
+                }
+                i = i + 2u64
+            } else {
+                out.push_byte(b[i])
+                i = i + 1u64
+            }
+        }
+        return out.into_str_lossy()
+    }
+    if hi - lo >= 2u64 && b[lo] == '\'' && b[hi - 1u64] == '\'' {
+        let out = std.bytes.Bytes.with_capacity(hi - lo)
+        let i = lo + 1u64
+        let end = hi - 1u64
+        while i < end {
+            if b[i] == '\'' && i + 1u64 < end && b[i + 1u64] == '\'' {
+                out.push_byte('\'')
+                i = i + 2u64
+            } else {
+                out.push_byte(b[i])
+                i = i + 1u64
+            }
+        }
+        return out.into_str_lossy()
+    }
+    ext_slice_str(b, lo, hi)
+}
+
+@overflow(wrap)
+priv fn parse_yaml_flow_list(b: [u8], lo: u64, hi: u64) -> Vec<str> {
+    let items = Vec.new<str>()
+    if hi - lo < 2u64 || b[lo] != '[' || b[hi - 1u64] != ']' {
+        return items
+    }
+    let start = lo + 1u64
+    let end = hi - 1u64
+    let cur = start
+    let in_sq = false
+    let in_dq = false
+    let depth: u64 = 0u64
+    let i = start
+    while i < end {
+        let c = b[i]
+        if in_dq {
+            if c == '\\' && i + 1u64 < end { i = i + 2u64; continue }
+            if c == '"' { in_dq = false }
+        } else if in_sq {
+            if c == '\'' { in_sq = false }
+        } else {
+            if c == '"' { in_dq = true }
+            else if c == '\'' { in_sq = true }
+            else if c == '[' || c == '{' { depth = depth + 1u64 }
+            else if (c == ']' || c == '}') && depth > 0u64 { depth = depth - 1u64 }
+            else if c == ',' && depth == 0u64 {
+                let item = unquote_yaml_scalar(b, cur, i)
+                if !item.is_empty() { items.push(move item) }
+                cur = i + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    let tail = unquote_yaml_scalar(b, cur, end)
+    if !tail.is_empty() { items.push(move tail) }
+    items
+}
+
+@overflow(wrap)
+priv fn find_yaml_colon(b: [u8], lo: u64, hi: u64) -> Option<u64> {
+    let in_sq = false
+    let in_dq = false
+    let i = lo
+    while i < hi {
+        let c = b[i]
+        if in_dq {
+            if c == '\\' && i + 1u64 < hi { i = i + 2u64; continue }
+            if c == '"' { in_dq = false }
+        } else if in_sq {
+            if c == '\'' { in_sq = false }
+        } else {
+            if c == '"' { in_dq = true }
+            else if c == '\'' { in_sq = true }
+            else if c == ':' {
+                if i + 1u64 == hi || ascii_is_hws(b[i + 1u64]) {
+                    return .Some(i)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+@inline
+priv fn is_yaml_block_scalar(b: [u8], lo: u64, hi: u64) -> bool {
+    if lo >= hi { return false }
+    let c = b[lo]
+    if c != '|' && c != '>' { return false }
+    if hi - lo == 1u64 { return true }
+    if hi - lo == 2u64 {
+        let c1 = b[lo + 1u64]
+        return c1 == '-' || c1 == '+' || (c1 >= '1' && c1 <= '9')
+    }
+    if hi - lo == 3u64 {
+        let c1 = b[lo + 1u64]
+        let c2 = b[lo + 2u64]
+        return (c1 == '-' || c1 == '+' || (c1 >= '1' && c1 <= '9'))
+            && (c2 == '-' || c2 == '+' || (c2 >= '1' && c2 <= '9'))
+    }
+    false
+}
+
+priv fn join_yaml_list_items(items: [str]) -> str {
+    let joined = std.bytes.Bytes.new()
+    for ii in 0u64..items.len() {
+        if ii > 0u64 { joined.push_str(", ") }
+        joined.push_str(items[ii])
+    }
+    joined.into_str_lossy()
+}
+
+/// Parse lightweight YAML key-value pairs from the inner frontmatter text.
+/// Returns `(entries, title, saw_comment_only, has_non_ws)` — never panics.
+@overflow(wrap)
+priv fn parse_yaml_frontmatter_entries(raw: str) -> (Vec<FrontmatterEntry>, Option<str>, bool, bool) {
+    let b: [u8] = raw
+    let n = b.len()
+    let entries = Vec.new<FrontmatterEntry>()
+    let title = Option<str>.None
+    let saw_comment = false
+    let has_non_ws = false
+
+    // Collect line spans once so nested lists / maps / block scalars can look ahead cleanly.
+    let l_start = Vec.new<u64>()
+    let l_end = Vec.new<u64>()
+    let pos: u64 = 0u64
+    while pos < n {
+        let (le, nxt) = ext_scan_line(b, pos)
+        l_start.push(pos)
+        l_end.push(le)
+        pos = nxt
+    }
+    let nl = l_start.len()
+    let li: u64 = 0u64
+    while li < nl {
+        let s0 = l_start[li]
+        let e0 = l_end[li]
+        let (tlo, thi) = ascii_trim_hws_bounds(b, s0, e0)
+        if tlo >= thi {
+            li = li + 1u64
+            continue
+        }
+        has_non_ws = true
+        if b[tlo] == '#' {
+            saw_comment = true
+            li = li + 1u64
+            continue
+        }
+        let key_indent = tlo - s0
+        if find_yaml_colon(b, tlo, thi) is .Some(col) {
+            let key = unquote_yaml_scalar(b, tlo, col)
+            if key.is_empty() {
+                li = li + 1u64
+                continue
+            }
+            let val_hi = strip_yaml_inline_comment(b, col + 1u64, thi)
+            let (vlo, vhi) = ascii_trim_hws_bounds(b, col + 1u64, val_hi)
+            if vlo < vhi && b[vlo] == '[' && b[vhi - 1u64] == ']' {
+                let items = parse_yaml_flow_list(b, vlo, vhi)
+                let val_str = join_yaml_list_items(items.view_of())
+                entries.push(FrontmatterEntry { key: move key, value: move val_str, items: move items })
+                li = li + 1u64
+            } else if vlo < vhi && is_yaml_block_scalar(b, vlo, vhi) {
+                let folded = b[vlo] == '>'
+                let buf = std.bytes.Bytes.new()
+                let j = li + 1u64
+                let first_seg = true
+                while j < nl {
+                    let js = l_start[j]
+                    let je = l_end[j]
+                    let (jtlo, jthi) = ascii_trim_hws_bounds(b, js, je)
+                    if jtlo >= jthi {
+                        if !first_seg { buf.push_byte('\n') }
+                        j = j + 1u64
+                        continue
+                    }
+                    if jtlo - js <= key_indent { break }
+                    if !first_seg {
+                        buf.push_byte(if folded { ' ' } else { '\n' })
+                    }
+                    buf.push_bytes(b[jtlo..jthi])
+                    first_seg = false
+                    j = j + 1u64
+                }
+                let val_str = buf.into_str_lossy()
+                if title is .None && key == "title" && !val_str.is_empty() {
+                    title = .Some(val_str.clone())
+                }
+                entries.push(FrontmatterEntry { key: move key, value: move val_str, items: Vec.new<str>() })
+                li = j
+            } else if vlo < vhi {
+                let val_str = unquote_yaml_scalar(b, vlo, vhi)
+                if title is .None && key == "title" && !val_str.is_empty() {
+                    title = .Some(val_str.clone())
+                }
+                entries.push(FrontmatterEntry { key: move key, value: move val_str, items: Vec.new<str>() })
+                li = li + 1u64
+            } else {
+                // Empty after `:` — collect nested block list (`- item`) or nested map (`sub: val`).
+                let items = Vec.new<str>()
+                let nested_kv = Vec.new<(str, str)>()
+                let j = li + 1u64
+                while j < nl {
+                    let js = l_start[j]
+                    let je = l_end[j]
+                    let (jtlo, jthi) = ascii_trim_hws_bounds(b, js, je)
+                    if jtlo >= jthi { j = j + 1u64; continue }
+                    if b[jtlo] == '#' { j = j + 1u64; continue }
+                    let ind = jtlo - js
+                    if ind >= key_indent && b[jtlo] == '-' && (jtlo + 1u64 == jthi || ascii_is_hws(b[jtlo + 1u64])) {
+                        let iv_hi = strip_yaml_inline_comment(b, jtlo + 1u64, jthi)
+                        let iv = unquote_yaml_scalar(b, jtlo + 1u64, iv_hi)
+                        if !iv.is_empty() { items.push(move iv) }
+                        j = j + 1u64
+                    } else if ind > key_indent {
+                        if find_yaml_colon(b, jtlo, jthi) is .Some(scol) {
+                            let sk = unquote_yaml_scalar(b, jtlo, scol)
+                            let sv_hi = strip_yaml_inline_comment(b, scol + 1u64, jthi)
+                            let sv = unquote_yaml_scalar(b, scol + 1u64, sv_hi)
+                            if !sk.is_empty() {
+                                nested_kv.push((move sk, move sv))
+                            }
+                        }
+                        j = j + 1u64
+                    } else {
+                        break
+                    }
+                }
+                if !items.is_empty() {
+                    let val_str = join_yaml_list_items(items.view_of())
+                    entries.push(FrontmatterEntry { key: move key, value: move val_str, items: move items })
+                } else if !nested_kv.is_empty() {
+                    for ni in 0u64..nested_kv.len() {
+                        let full_k = "$key.${nested_kv[ni].0}"
+                        entries.push(FrontmatterEntry { key: move full_k, value: nested_kv[ni].1.clone(), items: Vec.new<str>() })
+                    }
+                } else {
+                    entries.push(FrontmatterEntry { key: move key, value: "", items: Vec.new<str>() })
+                }
+                li = j
+            }
+        } else {
+            li = li + 1u64
+        }
+    }
+    (move entries, move title, saw_comment, has_non_ws)
+}
+
+/// Split optional YAML frontmatter (`--- ... ---` or `--- ... ...`) at byte 0 (after optional UTF-8 BOM).
+/// O(1) zero-allocation bailout when byte 0 is not `'-'`.
+@overflow(wrap)
+priv fn split_frontmatter(src: str) -> SplitFrontmatter {
+    let b: [u8] = src
+    let n = b.len()
+    let base: u64 = if n >= 3u64 && b[0u64] == 0xEFu8 && b[1u64] == 0xBBu8 && b[2u64] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    if n - base < 4u64 || b[base] != '-' || b[base + 1u64] != '-' || b[base + 2u64] != '-' {
+        return SplitFrontmatter { fm: .None, body_start: 0u64 }
+    }
+    let i = base + 3u64
+    while i < n && ascii_is_hws(b[i]) {
+        i = i + 1u64
+    }
+    let content_start: u64 = if i < n && b[i] == '\n' {
+        i + 1u64
+    } else if i < n && b[i] == '\r' {
+        if i + 1u64 < n && b[i + 1u64] == '\n' { i + 2u64 } else { i + 1u64 }
+    } else {
+        return SplitFrontmatter { fm: .None, body_start: 0u64 }
+    }
+
+    let limit = if content_start + MAX_FRONTMATTER_BYTES < n { content_start + MAX_FRONTMATTER_BYTES } else { n }
+    let pos = content_start
+    let is_first = true
+    while pos < limit {
+        let (le, nxt) = ext_scan_line(b, pos)
+        if is_fm_closing_line(b, pos, le) {
+            let raw = ext_slice_str(b, content_start, pos)
+            let (entries, title, saw_comment, has_non_ws) = parse_yaml_frontmatter_entries(raw)
+            // Defense-in-depth: non-empty body with zero valid YAML keys and no comments
+            // falls back to CommonMark (`<hr>` + paragraph/Setext).
+            if has_non_ws && entries.is_empty() && !saw_comment {
+                return SplitFrontmatter { fm: .None, body_start: 0u64 }
+            }
+            return SplitFrontmatter {
+                fm: .Some(Frontmatter { raw: move raw, entries: move entries, title: move title })
+                body_start: nxt
+            }
+        }
+        // Pandoc / pulldown-cmark guard: `---\n\n...` is `<hr>` + blank line, not frontmatter.
+        if is_first {
+            let (tlo, thi) = ascii_trim_hws_bounds(b, pos, le)
+            if tlo >= thi {
+                return SplitFrontmatter { fm: .None, body_start: 0u64 }
+            }
+            is_first = false
+        }
+        pos = nxt
+    }
+    SplitFrontmatter { fm: .None, body_start: 0u64 }
+}

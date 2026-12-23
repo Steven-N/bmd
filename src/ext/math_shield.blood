@@ -1,0 +1,1150 @@
+namespace bmd
+
+// ============================================================================
+// Inline & Display LaTeX Math Shielding + MathML Core + BMP Unicode Serializers
+//   - Strictly O(n) shielding for `$...$`, `` $`...`$ ``, `$$...$$`, and
+//     fenced `math`/`latex`/`tex` blocks with Pandoc/GitHub currency rules.
+//   - Accepts pre-scanned `MathShieldFlags` from `ExtScanMask` so callers
+//     never re-scan the document.
+//   - Offline W3C MathML Core serializer (`write_math_html`)
+//     and BMP Unicode serializer (`math_tex_to_unicode`).
+// ============================================================================
+
+priv struct ExtractedMath {
+    priv tex: str
+    priv display: bool
+}
+
+@derive(Copy)
+priv struct MathShieldFlags {
+    priv has_dollar: bool
+    priv has_math_fence: bool
+    priv unicode_direct_for_ansi: bool
+}
+
+@derive(Copy, Eq)
+priv enum MathHtmlMode {
+    Inline
+    DisplayBlock
+    DisplayInline
+}
+
+@inline
+@overflow(wrap)
+priv fn count_preceding_backslashes(b: [u8], pos: u64) -> u64 {
+    let cnt: u64 = 0u64
+    let i = pos
+    while i > 0u64 && b[i - 1u64] == '\\' {
+        cnt = cnt + 1u64
+        i = i - 1u64
+    }
+    cnt
+}
+
+@overflow(wrap)
+priv fn find_next_unescaped_dollar(b: [u8], start: u64, end: u64) -> u64 {
+    let pos = start
+    while pos < end {
+        let hit = std.bytes.find_byte(b, pos, end, '$')
+        if hit >= end { return end }
+        if (count_preceding_backslashes(b, hit) & 1u64) == 0u64 {
+            return hit
+        }
+        pos = hit + 1u64
+    }
+    end
+}
+
+@overflow(wrap)
+priv fn unescape_table_pipes(b: [u8], lo: u64, hi: u64) -> str {
+    if std.bytes.find_byte(b, lo, hi, '\\') >= hi {
+        return ext_slice_str(b, lo, hi)
+    }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    let i = lo
+    while i < hi {
+        if b[i] == '\\' && i + 1u64 < hi && b[i + 1u64] == '|' {
+            out.push_byte('|')
+            i = i + 2u64
+        } else {
+            out.push_byte(b[i])
+            i = i + 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+@inline
+priv fn extract_math_tex_slice(b: [u8], lo: u64, hi: u64, is_table_cell: bool) -> str {
+    if is_table_cell {
+        unescape_table_pipes(b, lo, hi)
+    } else {
+        ext_slice_str(b, lo, hi)
+    }
+}
+
+/// Find the end offset of a matching `k`-backtick code span starting after the opener at `pos`.
+/// Returns `0` when no matching closer exists in `b[pos..n]`.
+@overflow(wrap)
+priv fn find_matching_backtick_run(b: [u8], pos: u64, n: u64, k: u64) -> u64 {
+    let scan = pos
+    while scan < n {
+        let hit = std.bytes.find_byte(b, scan, n, '`')
+        if hit >= n { break }
+        let r0 = hit
+        while hit < n && b[hit] == '`' { hit = hit + 1u64 }
+        if hit - r0 == k {
+            return hit
+        }
+        scan = hit
+    }
+    0u64
+}
+
+/// Find closing `` `<k>$ `` for GitHub backtick math. Returns `.Some((inner_end, after_dollar))`.
+@overflow(wrap)
+priv fn find_backtick_math_close(b: [u8], pos: u64, n: u64, k: u64) -> Option<(u64, u64)> {
+    let scan = pos
+    while scan < n {
+        let hit = std.bytes.find_byte(b, scan, n, '`')
+        if hit >= n { break }
+        let r0 = hit
+        while hit < n && b[hit] == '`' { hit = hit + 1u64 }
+        if hit - r0 == k && hit < n && b[hit] == '$' {
+            return .Some((r0, hit + 1u64))
+        }
+        scan = hit
+    }
+    .None
+}
+
+/// Find closing unescaped `$$` starting from `pos`. Returns `n` if absent.
+@overflow(wrap)
+priv fn find_double_dollar_close(b: [u8], pos: u64, n: u64) -> u64 {
+    let scan = pos
+    while scan + 1u64 < n {
+        let hit = find_next_unescaped_dollar(b, scan, n)
+        if hit + 1u64 >= n { break }
+        if b[hit + 1u64] == '$' {
+            return hit
+        }
+        scan = hit + 1u64
+    }
+    n
+}
+
+/// Strictly O(n) inline math scanner with full Pandoc/GitHub currency disambiguation.
+/// Extracts `$...$`, GitHub `` $`...`$ ``, and mid-paragraph `$$...$$`, replacing each match
+/// in `out` with a PUA sentinel `\u{E000}<idx>\u{E001}` so CommonMark never mangles `_`, `*`, `\`.
+/// Returns `true` iff at least one math span was extracted.
+@overflow(wrap)
+priv fn shield_inline_math_slice(
+    b: [u8],
+    is_table_cell: bool,
+    mut spans: Vec<ExtractedMath>,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let n = b.len()
+    if std.bytes.find_byte(b, 0u64, n, '$') >= n {
+        return false
+    }
+    let start_count = spans.len()
+    let no_bt_close: [bool; 33] = [false; 33]
+    let no_bt_math: [bool; 33] = [false; 33]
+    let no_dd_close = false
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let c = b[pos]
+        if c == '\\' {
+            let nxt = if pos + 2u64 <= n { pos + 2u64 } else { n }
+            out.push_bytes(b[pos..nxt])
+            pos = nxt
+            continue
+        }
+        if c == '`' {
+            let k0 = pos
+            while pos < n && b[pos] == '`' { pos = pos + 1u64 }
+            let k = pos - k0
+            if k <= 32u64 && no_bt_close[k] {
+                out.push_bytes(b[k0..pos])
+                continue
+            }
+            let found_end = find_matching_backtick_run(b, pos, n, k)
+            if found_end > 0u64 {
+                out.push_bytes(b[k0..found_end])
+                pos = found_end
+            } else {
+                if k <= 32u64 { no_bt_close[k] = true }
+                out.push_bytes(b[k0..pos])
+            }
+            continue
+        }
+        if c == '<' {
+            // Skip simple inline HTML tag or angle autolink so `<span>$</span>100` stays intact.
+            let gt = std.bytes.find_byte(b, pos + 1u64, n, '>')
+            let lt_inner = std.bytes.find_byte(b, pos + 1u64, gt, '<')
+            if gt < n && lt_inner >= gt && gt > pos + 1u64 {
+                let c1 = b[pos + 1u64]
+                let looks_tag = (c1 >= 'a' && c1 <= 'z') || (c1 >= 'A' && c1 <= 'Z') || c1 == '/' || c1 == '!'
+                if looks_tag {
+                    out.push_bytes(b[pos..(gt + 1u64)])
+                    pos = gt + 1u64
+                    continue
+                }
+            }
+            out.push_byte('<')
+            pos = pos + 1u64
+            continue
+        }
+        if c == '$' {
+            let d0 = pos
+            while pos < n && b[pos] == '$' { pos = pos + 1u64 }
+            let d = pos - d0
+
+            // Case A: GitHub backtick math ($`...`$, exact d == 1 followed by '`')
+            if d == 1u64 && pos < n && b[pos] == '`' {
+                let bt0 = pos
+                let bt_end = pos
+                while bt_end < n && b[bt_end] == '`' { bt_end = bt_end + 1u64 }
+                let k = bt_end - bt0
+                if !(k <= 32u64 && no_bt_math[k]) {
+                    match find_backtick_math_close(b, bt_end, n, k) {
+                        .Some((matched_inner_end, matched_after)) => {
+                            let (ilo, ihi) = ascii_trim_hws_bounds(b, bt_end, matched_inner_end)
+                            if ilo < ihi {
+                                let tex = extract_math_tex_slice(b, ilo, ihi, is_table_cell)
+                                let idx = spans.len()
+                                spans.push(ExtractedMath { tex: move tex, display: false })
+                                push_math_sentinel(mut out, idx)
+                                pos = matched_after
+                                continue
+                            }
+                        }
+                        .None => {
+                            if k <= 32u64 { no_bt_math[k] = true }
+                        }
+                    }
+                }
+                // Unmatched $` — emit '$' literally and let backtick code-span handler run next.
+                out.push_byte('$')
+                continue
+            }
+
+            // Case B: Mid-paragraph display math `$$...$$` (d == 2)
+            if d == 2u64 {
+                if !no_dd_close {
+                    let found_close = find_double_dollar_close(b, pos, n)
+                    if found_close < n {
+                        let (ilo, ihi) = ascii_trim_hws_bounds(b, pos, found_close)
+                        if ilo < ihi {
+                            let tex = extract_math_tex_slice(b, ilo, ihi, is_table_cell)
+                            let idx = spans.len()
+                            spans.push(ExtractedMath { tex: move tex, display: true })
+                            push_math_sentinel(mut out, idx)
+                            pos = found_close + 2u64
+                            continue
+                        } else {
+                            out.push_bytes(b[d0..(found_close + 2u64)])
+                            pos = found_close + 2u64
+                            continue
+                        }
+                    } else {
+                        no_dd_close = true
+                    }
+                }
+                out.push_bytes(b[d0..pos])
+                continue
+            }
+
+            // Case C: Single-dollar inline math `$...$` with Pandoc/GitHub currency disambiguation
+            if d == 1u64 {
+                if pos >= n || ascii_is_ws(b[pos]) {
+                    out.push_byte('$')
+                    continue
+                }
+                let j = find_next_unescaped_dollar(b, pos, n)
+                if j >= n {
+                    // No unescaped '$' remains — copy tail verbatim and exit in O(1).
+                    out.push_bytes(b[d0..n])
+                    break
+                }
+                let valid_close = j > pos
+                    && !ascii_is_ws(b[j - 1u64])
+                    && !(j + 1u64 < n && ext_is_digit(b[j + 1u64]))
+                if valid_close {
+                    let tex = extract_math_tex_slice(b, pos, j, is_table_cell)
+                    let idx = spans.len()
+                    spans.push(ExtractedMath { tex: move tex, display: false })
+                    push_math_sentinel(mut out, idx)
+                    pos = j + 1u64
+                    continue
+                } else {
+                    // Abort opener at d0 (cannot cross non-closing '$'); resume right at j.
+                    out.push_bytes(b[d0..j])
+                    pos = j
+                    continue
+                }
+            }
+
+            // Case D: 3+ consecutive '$' stay literal.
+            out.push_bytes(b[d0..pos])
+            continue
+        }
+
+        // Bulk-copy plain bytes up to next special byte (`$`, `` ` ``, `\`, `<`).
+        let run0 = pos
+        pos = pos + 1u64
+        while pos < n {
+            let ch = b[pos]
+            if ch == '$' || ch == '`' || ch == '\\' || ch == '<' {
+                break
+            }
+            pos = pos + 1u64
+        }
+        out.push_bytes(b[run0..pos])
+    }
+
+    spans.len() > start_count
+}
+
+@inline
+@overflow(wrap)
+priv fn doc_next_line_span(b: [u8], pos: u64, n: u64, has_cr: bool) -> (u64, u64) {
+    if has_cr {
+        ext_scan_line(b, pos)
+    } else {
+        let nl = std.bytes.find_byte(b, pos, n, '\n')
+        if nl < n { (nl, nl + 1u64) } else { (n, n) }
+    }
+}
+
+/// Expand math PUA sentinels in `pb` directly to ANSI-escaped Unicode math inside `out`.
+@overflow(wrap)
+priv fn expand_math_sentinels_to_ansi(pb: [u8], spans: [ExtractedMath], mut out: std.bytes.Bytes) {
+    let pn = pb.len()
+    let pi: u64 = 0u64
+    let run0: u64 = 0u64
+    while pi < pn {
+        let hit = std.bytes.find_byte(pb, pi, pn, 0xEEu8)
+        if hit >= pn { break }
+        if try_decode_math_sentinel(pb, hit) is .Some((idx, next_i)) {
+            if idx < spans.len() {
+                if hit > run0 { out.push_bytes(pb[run0..hit]) }
+                push_ansi_escaped_math(mut out, spans[idx].tex)
+                pi = next_i
+                run0 = next_i
+                continue
+            }
+        }
+        pi = hit + 1u64
+    }
+    if run0 < pn {
+        out.push_bytes(pb[run0..pn])
+    }
+}
+
+/// Shield inline math on a single line `b[pos..le]` (with line ending `b[le..nxt]`).
+/// Returns `true` iff at least one math span was replaced, updating `run_start` to `nxt`.
+@overflow(wrap)
+priv fn try_shield_doc_line(
+    b: [u8],
+    pos: u64,
+    le: u64,
+    nxt: u64,
+    unicode_direct: bool,
+    mut spans: Vec<ExtractedMath>,
+    mut para_buf: std.bytes.Bytes,
+    mut out: std.bytes.Bytes,
+    mut run_start: u64,
+    mut any_replaced: bool,
+) {
+    let is_table = std.bytes.find_byte(b, pos, le, '|') < le
+    para_buf.clear()
+    let before_n = spans.len()
+    if !shield_inline_math_slice(b[pos..le], is_table, mut spans, mut para_buf) {
+        return
+    }
+    if !any_replaced {
+        out = std.bytes.Bytes.with_capacity(b.len() + 64u64)
+        any_replaced = true
+    }
+    if pos > run_start { out.push_bytes(b[run_start..pos]) }
+    if unicode_direct {
+        expand_math_sentinels_to_ansi(para_buf.view_of(), spans.view_of(), mut out)
+        while spans.len() > before_n {
+            let _ = spans.try_pop()
+        }
+    } else {
+        out.push_bytes(para_buf.view_of())
+    }
+    if le < nxt { out.push_bytes(b[le..nxt]) }
+    run_start = nxt
+}
+
+/// Shield inline math, standalone `$$...$$`, and fenced `math`/`latex`/`tex` blocks across
+/// an entire Markdown document while skipping non-math fenced & indented code blocks (used by `--html` & `-t`).
+/// Uses pre-scanned `flags` (never re-scans for `$` or math fences). Returns `.None` (zero copy) when unchanged.
+@overflow(wrap)
+priv fn shield_document_math(
+    src: str,
+    flags: MathShieldFlags,
+    mut spans: Vec<ExtractedMath>,
+) -> Option<str> {
+    if !flags.has_dollar && !flags.has_math_fence {
+        return .None
+    }
+    let b: [u8] = src
+    let n = b.len()
+    let has_cr = std.bytes.find_byte(b, 0u64, n, '\r') < n
+    let out = std.bytes.Bytes.new()
+    let para_buf = std.bytes.Bytes.with_capacity(256u64)
+    let start_spans = spans.len()
+    let any_replaced = false
+
+    let in_fence = false
+    let fch: u8 = 0u8
+    let flen: u64 = 0u64
+    let prev_blank = true
+    let pos: u64 = 0u64
+    let run_start: u64 = 0u64
+
+    while pos < n {
+        let (le, nxt) = doc_next_line_span(b, pos, n, has_cr)
+        let first_byte = if pos < le { b[pos] } else { 0u8 }
+
+        // Fast skip for ordinary non-indented lines outside fences that start with a plain char.
+        if !in_fence
+            && pos < le
+            && first_byte != ' '
+            && first_byte != '\t'
+            && first_byte != '`'
+            && first_byte != '~'
+            && first_byte != '$'
+        {
+            if !flags.has_dollar || std.bytes.find_byte(b, pos, le, '$') >= le {
+                prev_blank = false
+                pos = nxt
+                continue
+            }
+            try_shield_doc_line(
+                b,
+                pos,
+                le,
+                nxt,
+                flags.unicode_direct_for_ansi,
+                mut spans,
+                mut para_buf,
+                mut out,
+                mut run_start,
+                mut any_replaced,
+            )
+            prev_blank = false
+            pos = nxt
+            continue
+        }
+
+        let (cols, first_nb) = count_indent_cols(b, pos, le)
+        let is_blank = first_nb >= le
+
+        if in_fence {
+            if cols < 4u64 && is_fence_close(b, first_nb, le, fch, flen) {
+                in_fence = false
+            }
+            prev_blank = false
+            pos = nxt
+            continue
+        }
+        if cols < 4u64 {
+            if match_fence_open(b, first_nb, le) is .Some((ch, fl)) {
+                if flags.has_math_fence && is_math_fence_info(b, first_nb + fl, le) {
+                    let scan = nxt
+                    let content_end = n
+                    let close_nxt = n
+                    while scan < n {
+                        let (sle, snxt) = doc_next_line_span(b, scan, n, has_cr)
+                        let (scols, sfirst) = count_indent_cols(b, scan, sle)
+                        if scols < 4u64 && is_fence_close(b, sfirst, sle, ch, fl) {
+                            content_end = scan
+                            close_nxt = snxt
+                            break
+                        }
+                        scan = snxt
+                    }
+                    let tex = bytes_trimmed_to_str(b[nxt..content_end])
+                    if !tex.is_empty() {
+                        if !any_replaced {
+                            out = std.bytes.Bytes.with_capacity(n + 64u64)
+                            any_replaced = true
+                        }
+                        if pos > run_start { out.push_bytes(b[run_start..pos]) }
+                        if !prev_blank && !out.is_empty() {
+                            out.push_byte('\n')
+                        }
+                        if flags.unicode_direct_for_ansi {
+                            push_ansi_escaped_math(mut out, tex)
+                            out.push_str("\n\n")
+                        } else {
+                            let idx = spans.len()
+                            spans.push(ExtractedMath { tex: move tex, display: true })
+                            push_math_sentinel(mut out, idx)
+                            out.push_str("\n\n")
+                        }
+                        any_replaced = true
+                        pos = close_nxt
+                        run_start = close_nxt
+                        prev_blank = true
+                        continue
+                    }
+                    pos = close_nxt
+                    prev_blank = false
+                    continue
+                }
+                in_fence = true
+                fch = ch
+                flen = fl
+                prev_blank = false
+                pos = nxt
+                continue
+            }
+        }
+        if prev_blank && cols >= 4u64 && !is_blank {
+            pos = nxt
+            continue
+        }
+        // Standalone multi-line `$$\n...\n$$` display math block:
+        if flags.has_dollar && cols < 4u64 && le - first_nb >= 2u64 && b[first_nb] == '$' && b[first_nb + 1u64] == '$' {
+            let (tlo, thi) = ascii_trim_hws_bounds(b, first_nb, le)
+            if thi - tlo == 2u64 {
+                let scan = nxt
+                let found_end: u64 = 0u64
+                let close_nxt: u64 = 0u64
+                while scan < n {
+                    let (sle, snxt) = doc_next_line_span(b, scan, n, has_cr)
+                    let (slo, shi) = ascii_trim_hws_bounds(b, scan, sle)
+                    if slo >= shi { break }
+                    if shi - slo == 2u64 && b[slo] == '$' && b[slo + 1u64] == '$' {
+                        found_end = scan
+                        close_nxt = snxt
+                        break
+                    }
+                    scan = snxt
+                }
+                if close_nxt > 0u64 {
+                    let tex = bytes_trimmed_to_str(b[nxt..found_end])
+                    if !tex.is_empty() {
+                        if !any_replaced {
+                            out = std.bytes.Bytes.with_capacity(n + 64u64)
+                            any_replaced = true
+                        }
+                        if pos > run_start { out.push_bytes(b[run_start..pos]) }
+                        if flags.unicode_direct_for_ansi {
+                            push_ansi_escaped_math(mut out, tex)
+                            out.push_byte('\n')
+                        } else {
+                            let idx = spans.len()
+                            spans.push(ExtractedMath { tex: move tex, display: true })
+                            push_math_sentinel(mut out, idx)
+                            out.push_byte('\n')
+                        }
+                        any_replaced = true
+                        pos = close_nxt
+                        run_start = close_nxt
+                        prev_blank = false
+                        continue
+                    }
+                }
+            }
+        }
+
+        if is_blank || !flags.has_dollar || std.bytes.find_byte(b, pos, le, '$') >= le {
+            prev_blank = is_blank
+            pos = nxt
+            continue
+        }
+
+        try_shield_doc_line(
+            b,
+            pos,
+            le,
+            nxt,
+            flags.unicode_direct_for_ansi,
+            mut spans,
+            mut para_buf,
+            mut out,
+            mut run_start,
+            mut any_replaced,
+        )
+        prev_blank = false
+        pos = nxt
+    }
+
+    if !any_replaced && spans.len() == start_spans {
+        return .None
+    }
+    if run_start < n {
+        out.push_bytes(b[run_start..n])
+    }
+    .Some(out.into_str_lossy())
+}
+
+// --- Native W3C MathML Core Serializer (zero-JS offline HTML5) ---
+
+priv fn push_scalar_html_escaped(mut out: std.bytes.Bytes, cp: u32) {
+    if cp == 38u32 { out.push_str("&amp;") }
+    else if cp == 60u32 { out.push_str("&lt;") }
+    else if cp == 62u32 { out.push_str("&gt;") }
+    else if cp == 34u32 { out.push_str("&quot;") }
+    else { out.push_str(std.text.from_scalar(cp)) }
+}
+
+priv fn mathml_accent_cp(kind: math.tex.AccentKind) -> u32 {
+    match kind {
+        .Hat => 0x005Eu32
+        .Bar => 0x00AFu32
+        .Vec => 0x2192u32
+        .Tilde => 0x007Eu32
+    }
+}
+
+@overflow(wrap)
+priv fn emit_mathml_node(doc: math.tex.MathDoc, id: math.tex.NodeId, depth: u64, mut out: std.bytes.Bytes) {
+    if depth > 64u64 || id.raw.to_u64() >= doc.nodes.len() { return }
+    match doc.nodes[id.raw.to_u64()] {
+        .Empty => out.push_str("<mrow></mrow>")
+        .Glyph { codepoint, kind, .. } => {
+            let is_num = (codepoint >= 48u32 && codepoint <= 57u32) || (codepoint >= 0x1D7CEu32 && codepoint <= 0x1D7D7u32)
+            let is_op = match kind {
+                .Op | .Bin | .Rel | .Open | .Close | .Punct => true
+                .Ord | .Inner => false
+            }
+            if is_num {
+                out.push_str("<mn>")
+                push_scalar_html_escaped(mut out, codepoint)
+                out.push_str("</mn>")
+            } else if is_op {
+                out.push_str("<mo>")
+                push_scalar_html_escaped(mut out, codepoint)
+                out.push_str("</mo>")
+            } else {
+                out.push_str("<mi>")
+                push_scalar_html_escaped(mut out, codepoint)
+                out.push_str("</mi>")
+            }
+        }
+        .Space { mu } => {
+            if mu > 0i32 {
+                out.push_str("<mspace width=\"")
+                if mu >= 30i32 { out.push_str("2em") }
+                else if mu >= 15i32 { out.push_str("1em") }
+                else if mu >= 5i32 { out.push_str("0.28em") }
+                else { out.push_str("0.17em") }
+                out.push_str("\"/>")
+            }
+        }
+        .Row { items } | .Group { items, .. } => {
+            out.push_str("<mrow>")
+            let s = items.start.to_u64()
+            let e = s + items.len.to_u64()
+            for i in s..e {
+                if i < doc.children.len() {
+                    emit_mathml_node(doc, doc.children[i], depth + 1u64, mut out)
+                }
+            }
+            out.push_str("</mrow>")
+        }
+        .TextRun { span } => {
+            let s = span.start.to_u64()
+            let e = s + span.len.to_u64()
+            let tb: [u8] = doc.text
+            out.push_str("<mtext>")
+            if e <= tb.len() {
+                push_xml_escaped(mut out, ext_slice_str(tb, s, e), false)
+            }
+            out.push_str("</mtext>")
+        }
+        .SetStyle { .. } => ()
+        .Scripts { base, sub, sup, limits } => {
+            let use_underover = match limits {
+                .Limits => true
+                .Auto => {
+                    if base.raw.to_u64() < doc.nodes.len() {
+                        if doc.nodes[base.raw.to_u64()] is .Glyph { is_big_op, .. } { is_big_op } else { false }
+                    } else {
+                        false
+                    }
+                }
+                .NoLimits => false
+            }
+            match (sub, sup) {
+                (.Some(sb), .Some(sp)) => {
+                    out.push_str(if use_underover { "<munderover>" } else { "<msubsup>" })
+                    emit_mathml_node(doc, base, depth + 1u64, mut out)
+                    emit_mathml_node(doc, sb, depth + 1u64, mut out)
+                    emit_mathml_node(doc, sp, depth + 1u64, mut out)
+                    out.push_str(if use_underover { "</munderover>" } else { "</msubsup>" })
+                }
+                (.Some(sb), .None) => {
+                    out.push_str(if use_underover { "<munder>" } else { "<msub>" })
+                    emit_mathml_node(doc, base, depth + 1u64, mut out)
+                    emit_mathml_node(doc, sb, depth + 1u64, mut out)
+                    out.push_str(if use_underover { "</munder>" } else { "</msub>" })
+                }
+                (.None, .Some(sp)) => {
+                    out.push_str(if use_underover { "<mover>" } else { "<msup>" })
+                    emit_mathml_node(doc, base, depth + 1u64, mut out)
+                    emit_mathml_node(doc, sp, depth + 1u64, mut out)
+                    out.push_str(if use_underover { "</mover>" } else { "</msup>" })
+                }
+                (.None, .None) => emit_mathml_node(doc, base, depth + 1u64, mut out)
+            }
+        }
+        .Frac { num, den } => {
+            out.push_str("<mfrac>")
+            emit_mathml_node(doc, num, depth + 1u64, mut out)
+            emit_mathml_node(doc, den, depth + 1u64, mut out)
+            out.push_str("</mfrac>")
+        }
+        .Sqrt { degree, body } => {
+            match degree {
+                .Some(deg) => {
+                    out.push_str("<mroot>")
+                    emit_mathml_node(doc, body, depth + 1u64, mut out)
+                    emit_mathml_node(doc, deg, depth + 1u64, mut out)
+                    out.push_str("</mroot>")
+                }
+                .None => {
+                    out.push_str("<msqrt>")
+                    emit_mathml_node(doc, body, depth + 1u64, mut out)
+                    out.push_str("</msqrt>")
+                }
+            }
+        }
+        .Delimited { left, right, body } => {
+            out.push_str("<mrow>")
+            if left != 0u32 {
+                out.push_str("<mo stretchy=\"true\">")
+                push_scalar_html_escaped(mut out, left)
+                out.push_str("</mo>")
+            }
+            emit_mathml_node(doc, body, depth + 1u64, mut out)
+            if right != 0u32 {
+                out.push_str("<mo stretchy=\"true\">")
+                push_scalar_html_escaped(mut out, right)
+                out.push_str("</mo>")
+            }
+            out.push_str("</mrow>")
+        }
+        .Accent { kind, body } => {
+            out.push_str("<mover accent=\"true\">")
+            emit_mathml_node(doc, body, depth + 1u64, mut out)
+            out.push_str("<mo>")
+            push_scalar_html_escaped(mut out, mathml_accent_cp(kind))
+            out.push_str("</mo></mover>")
+        }
+        .Matrix { kind, rows, cols, cells } => {
+            let (ld, rd): (str, str) = match kind {
+                .Paren => ("(", ")")
+                .Bracket => ("[", "]")
+                .Cases => ("{", "")
+                .Plain | .Aligned => ("", "")
+            }
+            out.push_str("<mrow>")
+            if !ld.is_empty() {
+                out.push_str("<mo stretchy=\"true\">")
+                out.push_str(ld)
+                out.push_str("</mo>")
+            }
+            out.push_str("<mtable>")
+            let r_n = rows.to_u64()
+            let c_n = cols.to_u64()
+            let base_c = cells.start.to_u64()
+            for r in 0u64..r_n {
+                out.push_str("<mtr>")
+                for c in 0u64..c_n {
+                    let ci = base_c + r * c_n + c
+                    out.push_str("<mtd>")
+                    if ci < doc.children.len() {
+                        emit_mathml_node(doc, doc.children[ci], depth + 1u64, mut out)
+                    }
+                    out.push_str("</mtd>")
+                }
+                out.push_str("</mtr>")
+            }
+            out.push_str("</mtable>")
+            if !rd.is_empty() {
+                out.push_str("<mo stretchy=\"true\">")
+                out.push_str(rd)
+                out.push_str("</mo>")
+            }
+            out.push_str("</mrow>")
+        }
+    }
+}
+
+/// Emit offline W3C MathML Core HTML for a LaTeX expression, with XSS-safe monospace fallback.
+priv fn write_math_html(mut out: std.bytes.Bytes, tex: str, mode: MathHtmlMode) {
+    let parsed = try {
+        Option<math.tex.MathDoc>.Some(parse_latex(tex)?)
+    } catch {
+        math.tex.ParseError { .. } => Option<math.tex.MathDoc>.None
+    }
+    match move parsed {
+        .Some(doc) => {
+            match mode {
+                .DisplayBlock => {
+                    out.push_str("<div class=\"bmd-math-display\"><math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"block\">")
+                    emit_mathml_node(doc, doc.root, 0u64, mut out)
+                    out.push_str("</math></div>")
+                }
+                .DisplayInline => {
+                    out.push_str("<span class=\"bmd-math-display-inline\"><math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"block\">")
+                    emit_mathml_node(doc, doc.root, 0u64, mut out)
+                    out.push_str("</math></span>")
+                }
+                .Inline => {
+                    out.push_str("<span class=\"bmd-math-inline\"><math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"inline\">")
+                    emit_mathml_node(doc, doc.root, 0u64, mut out)
+                    out.push_str("</math></span>")
+                }
+            }
+        }
+        .None => {
+            match mode {
+                .DisplayBlock => {
+                    out.push_str("<div class=\"bmd-math-display\"><code class=\"bmd-math-fallback\">")
+                    push_xml_escaped(mut out, tex, false)
+                    out.push_str("</code></div>")
+                }
+                .DisplayInline => {
+                    out.push_str("<span class=\"bmd-math-display-inline\"><code class=\"bmd-math-fallback\">")
+                    push_xml_escaped(mut out, tex, false)
+                    out.push_str("</code></span>")
+                }
+                .Inline => {
+                    out.push_str("<code class=\"bmd-math-inline bmd-math-fallback\">")
+                    push_xml_escaped(mut out, tex, false)
+                    out.push_str("</code>")
+                }
+            }
+        }
+    }
+}
+
+// --- Clean BMP Unicode Math Serializer (for `-t` ANSI & Outline sidebar headings) ---
+
+priv fn math_alnum_to_bmp(cp: u32) -> u32 {
+    // Bold A-Z, a-z
+    if cp >= 0x1D400u32 && cp <= 0x1D419u32 { return 65u32 + (cp - 0x1D400u32) }
+    if cp >= 0x1D41Au32 && cp <= 0x1D433u32 { return 97u32 + (cp - 0x1D41Au32) }
+    // Italic A-Z, a-z
+    if cp >= 0x1D434u32 && cp <= 0x1D44Du32 { return 65u32 + (cp - 0x1D434u32) }
+    if cp >= 0x1D44Eu32 && cp <= 0x1D467u32 { return 97u32 + (cp - 0x1D44Eu32) }
+    // Bold Italic A-Z, a-z
+    if cp >= 0x1D468u32 && cp <= 0x1D481u32 { return 65u32 + (cp - 0x1D468u32) }
+    if cp >= 0x1D482u32 && cp <= 0x1D49Bu32 { return 97u32 + (cp - 0x1D482u32) }
+    // Script / Calligraphic A-Z, a-z (SMP entries; BMP holes ℬℰℱℋℐℒℳℛℯℊℴ stay BMP!)
+    if cp >= 0x1D49Cu32 && cp <= 0x1D4B5u32 { return 65u32 + (cp - 0x1D49Cu32) }
+    if cp >= 0x1D4B6u32 && cp <= 0x1D4CFu32 { return 97u32 + (cp - 0x1D4B6u32) }
+    // Fraktur A-Z, a-z (SMP entries; BMP holes ℭℌℑℜℨ stay BMP!)
+    if cp >= 0x1D504u32 && cp <= 0x1D51Du32 { return 65u32 + (cp - 0x1D504u32) }
+    if cp >= 0x1D51Eu32 && cp <= 0x1D537u32 { return 97u32 + (cp - 0x1D51Eu32) }
+    // Double-Struck / Blackboard A-Z, a-z (SMP entries; BMP holes ℂℍℕℙℚℝℤ stay BMP!)
+    if cp >= 0x1D538u32 && cp <= 0x1D551u32 { return 65u32 + (cp - 0x1D538u32) }
+    if cp >= 0x1D552u32 && cp <= 0x1D56Bu32 { return 97u32 + (cp - 0x1D552u32) }
+    // Sans-Serif A-Z, a-z
+    if cp >= 0x1D5A0u32 && cp <= 0x1D5B9u32 { return 65u32 + (cp - 0x1D5A0u32) }
+    if cp >= 0x1D5BAu32 && cp <= 0x1D5D3u32 { return 97u32 + (cp - 0x1D5BAu32) }
+    // Monospace A-Z, a-z
+    if cp >= 0x1D670u32 && cp <= 0x1D689u32 { return 65u32 + (cp - 0x1D670u32) }
+    if cp >= 0x1D68Au32 && cp <= 0x1D6A3u32 { return 97u32 + (cp - 0x1D68Au32) }
+    // Digits: Bold, Sans-Serif, Monospace
+    if cp >= 0x1D7CEu32 && cp <= 0x1D7D7u32 { return 48u32 + (cp - 0x1D7CEu32) }
+    if cp >= 0x1D7E2u32 && cp <= 0x1D7EBu32 { return 48u32 + (cp - 0x1D7E2u32) }
+    if cp >= 0x1D7F6u32 && cp <= 0x1D7FFu32 { return 48u32 + (cp - 0x1D7F6u32) }
+    if cp == 0x210Eu32 { return 104u32 } // Planck h -> 'h'
+    cp
+}
+
+priv fn ascii_to_sup_scalar(c: u8) -> Option<u32> {
+    match c {
+        '0' => .Some(0x2070u32)
+        '1' => .Some(0x00B9u32)
+        '2' => .Some(0x00B2u32)
+        '3' => .Some(0x00B3u32)
+        '4' => .Some(0x2074u32)
+        '5' => .Some(0x2075u32)
+        '6' => .Some(0x2076u32)
+        '7' => .Some(0x2077u32)
+        '8' => .Some(0x2078u32)
+        '9' => .Some(0x2079u32)
+        '+' => .Some(0x207Au32)
+        '-' => .Some(0x207Bu32)
+        '=' => .Some(0x207Cu32)
+        '(' => .Some(0x207Du32)
+        ')' => .Some(0x207Eu32)
+        'n' => .Some(0x207Fu32)
+        'i' => .Some(0x2071u32)
+        _ => .None
+    }
+}
+
+priv fn ascii_to_sub_scalar(c: u8) -> Option<u32> {
+    match c {
+        '0' => .Some(0x2080u32)
+        '1' => .Some(0x2081u32)
+        '2' => .Some(0x2082u32)
+        '3' => .Some(0x2083u32)
+        '4' => .Some(0x2084u32)
+        '5' => .Some(0x2085u32)
+        '6' => .Some(0x2086u32)
+        '7' => .Some(0x2087u32)
+        '8' => .Some(0x2088u32)
+        '9' => .Some(0x2089u32)
+        '+' => .Some(0x208Au32)
+        '-' => .Some(0x208Bu32)
+        '=' => .Some(0x208Cu32)
+        '(' => .Some(0x208Du32)
+        ')' => .Some(0x208Eu32)
+        'a' => .Some(0x2090u32)
+        'e' => .Some(0x2091u32)
+        'h' => .Some(0x2095u32)
+        'i' => .Some(0x1D62u32)
+        'j' => .Some(0x2C7Cu32)
+        'k' => .Some(0x2096u32)
+        'l' => .Some(0x2097u32)
+        'm' => .Some(0x2098u32)
+        'n' => .Some(0x2099u32)
+        'o' => .Some(0x2092u32)
+        'p' => .Some(0x209Au32)
+        'r' => .Some(0x1D63u32)
+        's' => .Some(0x209Bu32)
+        't' => .Some(0x209Cu32)
+        'u' => .Some(0x1D64u32)
+        'v' => .Some(0x1D65u32)
+        'x' => .Some(0x2093u32)
+        _ => .None
+    }
+}
+
+priv fn try_map_script_unicode_bytes(b: [u8], mut out: std.bytes.Bytes, is_sup: bool) -> bool {
+    let (lo, hi) = ascii_trim_hws_bounds(b, 0u64, b.len())
+    if lo >= hi { return false }
+    let start_len = out.len()
+    let i = lo
+    while i < hi {
+        let c = b[i]
+        // Also accept UTF-8 minus U+2212 (E2 88 92) inside scripts!
+        if c == 0xE2u8 && i + 2u64 < hi && b[i + 1u64] == 0x88u8 && b[i + 2u64] == 0x92u8 {
+            out.push_str(std.text.from_scalar(if is_sup { 0x207Bu32 } else { 0x208Bu32 }))
+            i = i + 3u64
+            continue
+        }
+        let mapped = if is_sup { ascii_to_sup_scalar(c) } else { ascii_to_sub_scalar(c) }
+        match mapped {
+            .Some(cp) => out.push_str(std.text.from_scalar(cp))
+            .None => {
+                out.truncate(start_len)
+                return false
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn emit_unicode_node(doc: math.tex.MathDoc, id: math.tex.NodeId, depth: u64, mut out: std.bytes.Bytes) {
+    if depth > 48u64 || id.raw.to_u64() >= doc.nodes.len() { return }
+    match doc.nodes[id.raw.to_u64()] {
+        .Empty | .SetStyle { .. } => ()
+        .Glyph { codepoint, kind, .. } => {
+            let bmp = math_alnum_to_bmp(codepoint)
+            let spaced = match kind {
+                .Bin | .Rel => true
+                _ => false
+            }
+            if spaced && !out.is_empty() {
+                let ob = out.view_of()
+                if ob[ob.len() - 1u64] != ' ' && ob[ob.len() - 1u64] != '(' && ob[ob.len() - 1u64] != '[' {
+                    out.push_byte(' ')
+                }
+            }
+            out.push_str(std.text.from_scalar(bmp))
+            if spaced { out.push_byte(' ') }
+        }
+        .Space { mu } => {
+            if mu > 0i32 { out.push_byte(' ') }
+        }
+        .Row { items } | .Group { items, .. } => {
+            let s = items.start.to_u64()
+            let e = s + items.len.to_u64()
+            for i in s..e {
+                if i < doc.children.len() {
+                    emit_unicode_node(doc, doc.children[i], depth + 1u64, mut out)
+                }
+            }
+        }
+        .TextRun { span } => {
+            let s = span.start.to_u64()
+            let e = s + span.len.to_u64()
+            let tb: [u8] = doc.text
+            if e <= tb.len() {
+                out.push_bytes(tb[s..e])
+            }
+        }
+        .Scripts { base, sub, sup, .. } => {
+            emit_unicode_node(doc, base, depth + 1u64, mut out)
+            if sub is .Some(sb) {
+                let sb_buf = std.bytes.Bytes.with_capacity(16u64)
+                emit_unicode_node(doc, sb, depth + 1u64, mut sb_buf)
+                let sv = sb_buf.view_of()
+                let (slo, shi) = ascii_trim_hws_bounds(sv, 0u64, sv.len())
+                if !try_map_script_unicode_bytes(sv[slo..shi], mut out, false) {
+                    if shi - slo == 1u64 {
+                        out.push_byte('_')
+                        out.push_bytes(sv[slo..shi])
+                    } else {
+                        out.push_str("_(")
+                        out.push_bytes(sv[slo..shi])
+                        out.push_byte(')')
+                    }
+                }
+            }
+            if sup is .Some(sp) {
+                let sp_buf = std.bytes.Bytes.with_capacity(16u64)
+                emit_unicode_node(doc, sp, depth + 1u64, mut sp_buf)
+                let sv = sp_buf.view_of()
+                let (slo, shi) = ascii_trim_hws_bounds(sv, 0u64, sv.len())
+                if !try_map_script_unicode_bytes(sv[slo..shi], mut out, true) {
+                    if shi - slo == 1u64 {
+                        out.push_byte('^')
+                        out.push_bytes(sv[slo..shi])
+                    } else {
+                        out.push_str("^(")
+                        out.push_bytes(sv[slo..shi])
+                        out.push_byte(')')
+                    }
+                }
+            }
+        }
+        .Frac { num, den } => {
+            let nb = std.bytes.Bytes.with_capacity(24u64)
+            let db = std.bytes.Bytes.with_capacity(24u64)
+            emit_unicode_node(doc, num, depth + 1u64, mut nb)
+            emit_unicode_node(doc, den, depth + 1u64, mut db)
+            let nv = nb.view_of()
+            let dv = db.view_of()
+            let (nlo, nhi) = ascii_trim_hws_bounds(nv, 0u64, nv.len())
+            let (dlo, dhi) = ascii_trim_hws_bounds(dv, 0u64, dv.len())
+            let n_atom = nhi - nlo <= 2u64 && std.bytes.find_byte(nv, nlo, nhi, ' ') >= nhi
+            let d_atom = dhi - dlo <= 2u64 && std.bytes.find_byte(dv, dlo, dhi, ' ') >= dhi
+            if !n_atom { out.push_byte('(') }
+            out.push_bytes(nv[nlo..nhi])
+            if !n_atom { out.push_byte(')') }
+            out.push_byte('/')
+            if !d_atom { out.push_byte('(') }
+            out.push_bytes(dv[dlo..dhi])
+            if !d_atom { out.push_byte(')') }
+        }
+        .Sqrt { degree, body } => {
+            if degree is .Some(deg) {
+                let db = std.bytes.Bytes.with_capacity(8u64)
+                emit_unicode_node(doc, deg, depth + 1u64, mut db)
+                let dv = db.view_of()
+                let (dlo, dhi) = ascii_trim_hws_bounds(dv, 0u64, dv.len())
+                if !try_map_script_unicode_bytes(dv[dlo..dhi], mut out, true) {
+                    out.push_bytes(dv[dlo..dhi])
+                }
+            }
+            out.push_str("√")
+            let bb = std.bytes.Bytes.with_capacity(24u64)
+            emit_unicode_node(doc, body, depth + 1u64, mut bb)
+            let bv = bb.view_of()
+            let (blo, bhi) = ascii_trim_hws_bounds(bv, 0u64, bv.len())
+            if bhi - blo <= 1u64 {
+                out.push_bytes(bv[blo..bhi])
+            } else {
+                out.push_byte('(')
+                out.push_bytes(bv[blo..bhi])
+                out.push_byte(')')
+            }
+        }
+        .Delimited { left, right, body } => {
+            if left != 0u32 { out.push_str(std.text.from_scalar(left)) }
+            emit_unicode_node(doc, body, depth + 1u64, mut out)
+            if right != 0u32 { out.push_str(std.text.from_scalar(right)) }
+        }
+        .Accent { kind, body } => {
+            emit_unicode_node(doc, body, depth + 1u64, mut out)
+            let comb: u32 = match kind {
+                .Hat => 0x0302u32
+                .Bar => 0x0304u32
+                .Vec => 0x20D7u32
+                .Tilde => 0x0303u32
+            }
+            out.push_str(std.text.from_scalar(comb))
+        }
+        .Matrix { kind, rows, cols, cells } => {
+            let (ld, rd): (str, str) = match kind {
+                .Paren => ("(", ")")
+                .Bracket => ("[", "]")
+                .Cases => ("{ ", " }")
+                .Plain | .Aligned => ("", "")
+            }
+            out.push_str(ld)
+            let r_n = rows.to_u64()
+            let c_n = cols.to_u64()
+            let base_c = cells.start.to_u64()
+            for r in 0u64..r_n {
+                if r > 0u64 { out.push_str("; ") }
+                for c in 0u64..c_n {
+                    if c > 0u64 {
+                        if kind == math.tex.MatrixKind.Aligned || kind == math.tex.MatrixKind.Cases {
+                            out.push_byte(' ')
+                        } else {
+                            out.push_str(", ")
+                        }
+                    }
+                    let ci = base_c + r * c_n + c
+                    if ci < doc.children.len() {
+                        emit_unicode_node(doc, doc.children[ci], depth + 1u64, mut out)
+                    }
+                }
+            }
+            out.push_str(rd)
+        }
+    }
+}
+
+/// Render a LaTeX expression to clean BMP Unicode (for `-t` ANSI & Outline sidebar headings).
+pub fn math_tex_to_unicode(tex: str) -> str {
+    let parsed = try {
+        Option<math.tex.MathDoc>.Some(parse_latex(tex)?)
+    } catch {
+        math.tex.ParseError { .. } => Option<math.tex.MathDoc>.None
+    }
+    match move parsed {
+        .Some(doc) => {
+            let buf = std.bytes.Bytes.with_capacity(tex.len() + 16u64)
+            emit_unicode_node(doc, doc.root, 0u64, mut buf)
+            bytes_trimmed_to_str(buf.view_of())
+        }
+        .None => tex.clone()
+    }
+}
+
+/// Push BMP Unicode math into a Markdown source buffer with Markdown inline specials escaped
+/// so `md.to_ansi` emits exact glyphs and computes exact terminal widths.
+@overflow(wrap)
+priv fn push_ansi_escaped_math(mut out: std.bytes.Bytes, tex: str) {
+    let uni = math_tex_to_unicode(tex)
+    let ub: [u8] = uni
+    for i in 0u64..ub.len() {
+        let c = ub[i]
+        if c == '*' || c == '_' || c == '~' || c == '`' || c == '[' || c == ']' || c == '\\' || c == '<' || c == '>' || c == '&' {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+    }
+}

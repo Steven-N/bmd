@@ -1,0 +1,1678 @@
+namespace bmd
+
+// ============================================================================
+// Fast, Strictly O(n) AMS-LaTeX / KaTeX Compatibility Lowering Pass
+//   - Zero-allocation fast path when input uses only native `pkg/math/tex`
+//   - Strict O(n) single-cursor lowering with explicit depth & output caps
+//   - Preserves all real syntax errors (unclosed groups/envs/\left, unknown cmds, double scripts)
+//   - Reusable `EnvFrame` scratch stack threaded through recursive arg lowerers
+// ============================================================================
+
+priv const MAX_TEX_NORM_DEPTH: u64 = 64u64
+priv const MAX_TEX_NORM_OUT: u64 = 16_384u64
+priv const STOP_TOP: u8 = 0u8
+priv const STOP_RBRACE: u8 = 1u8
+priv const STOP_RBRACKET: u8 = 2u8
+
+// --- Shared Low-Level Cursor Helpers ---
+
+@overflow(wrap)
+priv fn skip_tex_ws_comments(b: [u8], pos_in: u64) -> u64 {
+    let n = b.len()
+    let p = pos_in
+    while p < n {
+        let c = b[p]
+        if ascii_is_ws(c) {
+            p = p + 1u64
+        } else if c == '%' {
+            let nl = std.bytes.find_byte(b, p + 1u64, n, '\n')
+            p = if nl < n { nl + 1u64 } else { n }
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// Skip balanced `{...}` group starting at `b[open] == '{'`, returning `(inner_end, after_close, closed)`.
+@overflow(wrap)
+priv fn skip_balanced_braces(b: [u8], open: u64) -> (u64, u64, bool) {
+    let n = b.len()
+    if open >= n || b[open] != '{' {
+        return (open, open, false)
+    }
+    let p = open + 1u64
+    let depth: u64 = 1u64
+    while p < n {
+        let c = b[p]
+        if c == '\\' {
+            p = if p + 2u64 <= n { p + 2u64 } else { n }
+            continue
+        }
+        if c == '%' {
+            let nl = std.bytes.find_byte(b, p + 1u64, n, '\n')
+            p = if nl < n { nl + 1u64 } else { n }
+            continue
+        }
+        if c == '{' {
+            depth = depth + 1u64
+        } else if c == '}' {
+            depth = depth - 1u64
+            if depth == 0u64 {
+                return (p, p + 1u64, true)
+            }
+        }
+        p = p + 1u64
+    }
+    (n, n, false)
+}
+
+/// Skip balanced `[...]` optional bracket group (respecting nested `{...}` and escapes).
+@overflow(wrap)
+priv fn skip_balanced_brackets(b: [u8], open: u64) -> (u64, u64, bool) {
+    let n = b.len()
+    if open >= n || b[open] != '[' {
+        return (open, open, false)
+    }
+    let p = open + 1u64
+    let brace_d: u64 = 0u64
+    while p < n {
+        let c = b[p]
+        if c == '\\' {
+            p = if p + 2u64 <= n { p + 2u64 } else { n }
+            continue
+        }
+        if c == '%' {
+            let nl = std.bytes.find_byte(b, p + 1u64, n, '\n')
+            p = if nl < n { nl + 1u64 } else { n }
+            continue
+        }
+        if c == '{' {
+            brace_d = brace_d + 1u64
+        } else if c == '}' && brace_d > 0u64 {
+            brace_d = brace_d - 1u64
+        } else if c == ']' && brace_d == 0u64 {
+            return (p, p + 1u64, true)
+        }
+        p = p + 1u64
+    }
+    (n, n, false)
+}
+
+@inline
+priv fn skip_opt_bracket_arg(b: [u8], pos_in: u64) -> u64 {
+    let p = skip_tex_ws_comments(b, pos_in)
+    if p < b.len() && b[p] == '[' {
+        let (_, end, ok) = skip_balanced_brackets(b, p)
+        if ok { return end }
+    }
+    pos_in
+}
+
+@inline
+priv fn skip_braced_arg(b: [u8], pos_in: u64) -> u64 {
+    let p = skip_tex_ws_comments(b, pos_in)
+    if p < b.len() && b[p] == '{' {
+        let (_, end, ok) = skip_balanced_braces(b, p)
+        if ok { return end }
+    }
+    pos_in
+}
+
+/// True iff `b[lo..hi]` looks like a TeX dimension length such as `4pt`, `-2.5mm`, `0.5em`.
+@overflow(wrap)
+priv fn looks_like_tex_dim(b: [u8], lo_in: u64, hi_in: u64) -> bool {
+    let lo = lo_in
+    let hi = hi_in
+    while lo < hi && ascii_is_ws(b[lo]) { lo = lo + 1u64 }
+    while hi > lo && ascii_is_ws(b[hi - 1u64]) { hi = hi - 1u64 }
+    if hi - lo < 3u64 || hi - lo > 16u64 { return false }
+    let p = lo
+    if b[p] == '+' || b[p] == '-' { p = p + 1u64 }
+    let saw_digit = false
+    while p < hi && (tex_is_digit(b[p]) || b[p] == '.') {
+        if tex_is_digit(b[p]) { saw_digit = true }
+        p = p + 1u64
+    }
+    if !saw_digit || hi - p != 2u64 { return false }
+    let u0 = b[p]
+    let u1 = b[p + 1u64]
+    (u0 == 'p' && (u1 == 't' || u1 == 'x' || u1 == 'c'))
+        || (u0 == 'e' && (u1 == 'm' || u1 == 'x'))
+        || (u0 == 'm' && (u1 == 'm' || u1 == 'u'))
+        || (u0 == 'c' && (u1 == 'm' || u1 == 'c'))
+        || (u0 == 'i' && u1 == 'n')
+        || (u0 == 's' && u1 == 'p')
+        || (u0 == 'b' && u1 == 'p')
+        || (u0 == 'd' && u1 == 'd')
+}
+
+/// Scan a delimiter token starting after whitespace at `pos_in`.
+/// Returns `.Some((start, end))` or `.None` if no valid delimiter token exists.
+@overflow(wrap)
+priv fn scan_delim_token(b: [u8], pos_in: u64) -> Option<(u64, u64)> {
+    let n = b.len()
+    let p = skip_tex_ws_comments(b, pos_in)
+    if p >= n { return .None }
+    let c = b[p]
+    if c == '\\' {
+        if p + 1u64 >= n { return .None }
+        let nxt = b[p + 1u64]
+        if tex_is_alpha(nxt) {
+            let e = p + 1u64
+            while e < n && tex_is_alpha(b[e]) { e = e + 1u64 }
+            if is_valid_delim_cmd_name(b[(p + 1u64)..e]) {
+                return .Some((p, e))
+            }
+            return .None
+        }
+        if nxt == '{' || nxt == '}' || nxt == '|' {
+            return .Some((p, p + 2u64))
+        }
+        return .None
+    }
+    if is_valid_delim_char(c) {
+        return .Some((p, p + 1u64))
+    }
+    .None
+}
+
+// --- Zero-Allocation Fast-Path Pre-Scan ---
+
+/// Returns `(needs_lowering, has_middle)` with ZERO heap allocations.
+@overflow(wrap)
+priv fn scan_tex_needs_lowering(b: [u8]) -> (bool, bool) {
+    let n = b.len()
+    if n == 0u64 || std.bytes.find_byte(b, 0u64, n, '\\') >= n {
+        return (false, false)
+    }
+    let needs = false
+    let has_middle = false
+    let has_pct = std.bytes.find_byte(b, 0u64, n, '%') < n
+    let p: u64 = 0u64
+    while p < n {
+        if !has_pct {
+            p = std.bytes.find_byte(b, p, n, '\\')
+            if p >= n { break }
+        } else {
+            let c = b[p]
+            if c == '%' {
+                let nl = std.bytes.find_byte(b, p + 1u64, n, '\n')
+                p = if nl < n { nl + 1u64 } else { n }
+                continue
+            }
+            if c != '\\' {
+                p = p + 1u64
+                continue
+            }
+        }
+        if p + 1u64 >= n { break }
+        let nb = b[p + 1u64]
+        if nb == '\\' {
+            let after = p + 2u64
+            if after < n && b[after] == '*' {
+                needs = true
+                p = after + 1u64
+                continue
+            }
+            let ws = skip_tex_ws_comments(b, after)
+            if ws < n && b[ws] == '[' {
+                let (ie, ae, ok) = skip_balanced_brackets(b, ws)
+                if ok && looks_like_tex_dim(b, ws + 1u64, ie) {
+                    needs = true
+                    p = ae
+                    continue
+                }
+            }
+            p = after
+            continue
+        }
+        if nb == '>' {
+            needs = true
+            p = p + 2u64
+            continue
+        }
+        if !tex_is_alpha(nb) {
+            p = p + 2u64
+            continue
+        }
+        let ce = p + 1u64
+        while ce < n && tex_is_alpha(b[ce]) { ce = ce + 1u64 }
+        let cmd = b[(p + 1u64)..ce]
+        if tex_eq(cmd, "text") || tex_eq(cmd, "textrm") {
+            let g0 = skip_tex_ws_comments(b, ce)
+            if g0 < n && b[g0] == '{' {
+                let (_, after, _) = skip_balanced_braces(b, g0)
+                p = after
+                continue
+            }
+            p = ce
+            continue
+        }
+        if tex_eq(cmd, "begin") || tex_eq(cmd, "end") {
+            let g0 = skip_tex_ws_comments(b, ce)
+            if g0 < n && b[g0] == '{' {
+                let (ie, after, ok) = skip_balanced_braces(b, g0)
+                if ok && lookup_lowered_env(b[(g0 + 1u64)..ie]) is .Some(_) {
+                    needs = true
+                }
+                p = after
+                continue
+            }
+            p = ce
+            continue
+        }
+        if tex_eq(cmd, "middle") {
+            needs = true
+            has_middle = true
+            p = ce
+            continue
+        }
+        if !needs && (is_lowered_special_cmd(cmd) || lookup_tex_alias(cmd) is .Some(_)) {
+            needs = true
+        }
+        p = ce
+    }
+    (needs, has_middle)
+}
+
+// --- Strictly O(n) `\middle` Delimiter Expansion Pass ---
+
+@derive(Copy)
+priv struct LeftRec {
+    priv insert_at: u64
+    priv middle_count: u32
+}
+
+/// Rewrites `\left L ... \middle M ... \right R` to `\left L \left. ... \right M ... \right R`
+/// in strictly O(n) time so outer delimiters stretch symmetrically and `\middle` stretches to match.
+@overflow(wrap)
+priv fn expand_middle_delims(b: [u8]) -> str {
+    let n = b.len()
+    let left_recs = Vec.new<LeftRec>()
+    let left_stack = Vec.new<u64>()
+    let p: u64 = 0u64
+
+    while p < n {
+        let c = b[p]
+        if c == '%' {
+            let nl = std.bytes.find_byte(b, p + 1u64, n, '\n')
+            p = if nl < n { nl + 1u64 } else { n }
+            continue
+        }
+        if c != '\\' {
+            p = p + 1u64
+            continue
+        }
+        if p + 1u64 >= n { break }
+        if !tex_is_alpha(b[p + 1u64]) {
+            p = p + 2u64
+            continue
+        }
+        let ce = p + 1u64
+        while ce < n && tex_is_alpha(b[ce]) { ce = ce + 1u64 }
+        let cmd = b[(p + 1u64)..ce]
+        if tex_eq(cmd, "text") || tex_eq(cmd, "textrm") || is_text_alias_cmd(cmd) {
+            let g0 = skip_tex_ws_comments(b, ce)
+            if g0 < n && b[g0] == '{' {
+                let (_, after, _) = skip_balanced_braces(b, g0)
+                p = after
+                continue
+            }
+            p = ce
+            continue
+        }
+        if tex_eq(cmd, "left") {
+            if scan_delim_token(b, ce) is .Some((_, dend)) {
+                let idx = left_recs.len()
+                left_recs.push(LeftRec { insert_at: dend, middle_count: 0u32 })
+                left_stack.push(idx)
+                p = dend
+                continue
+            }
+            p = ce
+            continue
+        }
+        if tex_eq(cmd, "middle") {
+            if !left_stack.is_empty() {
+                let top_idx = left_stack[left_stack.len() - 1u64]
+                if left_recs[top_idx].middle_count < 16u32 {
+                    left_recs[top_idx].middle_count = left_recs[top_idx].middle_count + 1u32
+                }
+            }
+            p = ce
+            continue
+        }
+        if tex_eq(cmd, "right") {
+            if !left_stack.is_empty() {
+                let _ = left_stack.try_pop()
+            }
+            if scan_delim_token(b, ce) is .Some((_, dend)) {
+                p = dend
+                continue
+            }
+            p = ce
+            continue
+        }
+        p = ce
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n + 32u64)
+    let ri: u64 = 0u64
+    while ri < left_recs.len() && left_recs[ri].middle_count == 0u32 {
+        ri = ri + 1u64
+    }
+    let i: u64 = 0u64
+    while i < n && out.len() < MAX_TEX_NORM_OUT {
+        while ri < left_recs.len() && left_recs[ri].insert_at == i {
+            let cnt = left_recs[ri].middle_count
+            for _ in 0u32..cnt {
+                if out.len() + 6u64 < MAX_TEX_NORM_OUT {
+                    out.push_str("\\left.")
+                }
+            }
+            ri = ri + 1u64
+            while ri < left_recs.len() && left_recs[ri].middle_count == 0u32 {
+                ri = ri + 1u64
+            }
+        }
+        let c = b[i]
+        if c == '%' {
+            let nl = std.bytes.find_byte(b, i + 1u64, n, '\n')
+            let end = if nl < n { nl + 1u64 } else { n }
+            out.push_bytes(b[i..end])
+            i = end
+            continue
+        }
+        if c == '\\' && i + 1u64 < n && tex_is_alpha(b[i + 1u64]) {
+            let ce = i + 1u64
+            while ce < n && tex_is_alpha(b[ce]) { ce = ce + 1u64 }
+            let cmd = b[(i + 1u64)..ce]
+            if tex_eq(cmd, "text") || tex_eq(cmd, "textrm") || is_text_alias_cmd(cmd) {
+                let g0 = skip_tex_ws_comments(b, ce)
+                if g0 < n && b[g0] == '{' {
+                    let (_, after, _) = skip_balanced_braces(b, g0)
+                    out.push_bytes(b[i..after])
+                    i = after
+                    continue
+                }
+            }
+            if tex_eq(cmd, "middle") {
+                out.push_str("\\right")
+                i = ce
+                continue
+            }
+            out.push_bytes(b[i..ce])
+            i = ce
+            continue
+        }
+        out.push_byte(c)
+        i = i + 1u64
+    }
+    while ri < left_recs.len() {
+        if left_recs[ri].insert_at == n {
+            for _ in 0u32..left_recs[ri].middle_count {
+                if out.len() + 6u64 < MAX_TEX_NORM_OUT {
+                    out.push_str("\\left.")
+                }
+            }
+        }
+        ri = ri + 1u64
+    }
+    out.into_str_lossy()
+}
+
+// --- Core Single-Cursor O(n) TeX Compatibility Lowerer ---
+
+priv struct EnvFrame {
+    raw_name: str
+    close_seq: str
+    row_prefix: str
+    brace_depth: u64
+}
+
+@derive(Copy)
+priv struct LowerArgRes {
+    found: bool
+    was_braced: bool
+    closed: bool
+}
+
+/// Emit an alphabet-transformed (`\mathcal`, `\mathfrak`, `\mathsf`, `\mathtt`) span `b[lo..hi]`.
+@overflow(wrap)
+priv fn emit_alpha_transformed(b: [u8], lo: u64, hi: u64, kind: TexAlphaKind, mut out: std.bytes.Bytes) {
+    let p = lo
+    while p < hi && out.len() < MAX_TEX_NORM_OUT {
+        let c = b[p]
+        if c == '%' {
+            let nl = std.bytes.find_byte(b, p + 1u64, hi, '\n')
+            let end = if nl < hi { nl + 1u64 } else { hi }
+            out.push_bytes(b[p..end])
+            p = end
+            continue
+        }
+        if c == '\\' {
+            if p + 1u64 < hi && tex_is_alpha(b[p + 1u64]) {
+                let ce = p + 1u64
+                while ce < hi && tex_is_alpha(b[ce]) { ce = ce + 1u64 }
+                out.push_bytes(b[p..ce])
+                p = ce
+            } else {
+                let end = if p + 2u64 <= hi { p + 2u64 } else { hi }
+                out.push_bytes(b[p..end])
+                p = end
+            }
+            continue
+        }
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            tex_push_utf8(mut out, map_alpha_char(c, kind))
+        } else {
+            out.push_byte(c)
+        }
+        p = p + 1u64
+    }
+}
+
+/// Check if the next non-ws/comment token at `pos_in` is `\end` or `}`.
+@overflow(wrap)
+priv fn next_is_env_or_group_close(b: [u8], pos_in: u64) -> bool {
+    let n = b.len()
+    let p = skip_tex_ws_comments(b, pos_in)
+    if p >= n { return true }
+    if b[p] == '}' { return true }
+    if b[p] == '\\' && p + 4u64 <= n && b[p + 1u64] == 'e' && b[p + 2u64] == 'n' && b[p + 3u64] == 'd' {
+        if p + 4u64 == n || !tex_is_alpha(b[p + 4u64]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Lower a nested braced/bracketed subsequence while reusing the caller's `env_stack`
+/// via a scoped watermark (restored unconditionally on return).
+@overflow(wrap)
+priv fn lower_tex_subseq(
+    b: [u8],
+    mut pos: u64,
+    stop_kind: u8,
+    group_row_prefix: str,
+    depth: u64,
+    mut env_stack: Vec<EnvFrame>,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let env_base = env_stack.len()
+    let closed = lower_tex_seq(b, mut pos, stop_kind, group_row_prefix, depth, env_base, mut env_stack, mut out)
+    while env_stack.len() > env_base {
+        let _ = env_stack.try_pop()
+    }
+    closed
+}
+
+/// Read one TeX argument at `pos` (either `{...}` lowered recursively, or single token) into `dst`.
+@overflow(wrap)
+priv fn lower_one_arg(
+    b: [u8],
+    mut pos: u64,
+    depth: u64,
+    mut env_stack: Vec<EnvFrame>,
+    mut dst: std.bytes.Bytes,
+) -> LowerArgRes {
+    let n = b.len()
+    let p = skip_tex_ws_comments(b, pos)
+    if p >= n || b[p] == '}' {
+        return LowerArgRes { found: false, was_braced: false, closed: false }
+    }
+    if b[p] == '{' {
+        pos = p + 1u64
+        let closed = lower_tex_subseq(b, mut pos, STOP_RBRACE, "", depth + 1u64, mut env_stack, mut dst)
+        return LowerArgRes { found: true, was_braced: true, closed }
+    }
+    // Single-token argument (command or single UTF-8 scalar).
+    if b[p] == '\\' {
+        if p + 1u64 >= n {
+            pos = n
+            dst.push_byte('\\')
+            return LowerArgRes { found: true, was_braced: false, closed: true }
+        }
+        if tex_is_alpha(b[p + 1u64]) {
+            let ce = p + 1u64
+            while ce < n && tex_is_alpha(b[ce]) { ce = ce + 1u64 }
+            let cmd = b[(p + 1u64)..ce]
+            pos = ce
+            if lookup_tex_alias(cmd) is .Some(repl) {
+                dst.push_str(repl)
+            } else {
+                dst.push_bytes(b[p..ce])
+            }
+            return LowerArgRes { found: true, was_braced: false, closed: true }
+        }
+        let end = if p + 2u64 <= n { p + 2u64 } else { n }
+        dst.push_bytes(b[p..end])
+        pos = end
+        return LowerArgRes { found: true, was_braced: false, closed: true }
+    }
+    let step = std.text.scalar_len(b[p])
+    let end = if step == 0u64 || p + step > n { p + 1u64 } else { p + step }
+    dst.push_bytes(b[p..end])
+    pos = end
+    LowerArgRes { found: true, was_braced: false, closed: true }
+}
+
+/// Lower one argument and emit `{arg}` (preserving unclosed `{` if the input brace was unclosed).
+@overflow(wrap)
+priv fn lower_emit_unwrapped_arg(
+    b: [u8],
+    mut pos: u64,
+    depth: u64,
+    mut env_stack: Vec<EnvFrame>,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let body = std.bytes.Bytes.with_capacity(32u64)
+    let rb = lower_one_arg(b, mut pos, depth, mut env_stack, mut body)
+    if !rb.found {
+        return false
+    }
+    out.push_byte('{')
+    out.push_bytes(body.view_of())
+    if !rb.was_braced || rb.closed {
+        out.push_byte('}')
+    }
+    true
+}
+
+// --- Construct-Specific Lowering Handlers ---
+
+/// Lower `\begin{...}` and `\end{...}` environments, managing `env_stack` frames.
+@overflow(wrap)
+priv fn lower_env_cmd(
+    b: [u8],
+    is_begin: bool,
+    orig_start: u64,
+    cmd_end: u64,
+    brace_depth: u64,
+    env_base: u64,
+    mut pos: u64,
+    mut env_stack: Vec<EnvFrame>,
+    mut out: std.bytes.Bytes,
+) {
+    let n = b.len()
+    let g0 = skip_tex_ws_comments(b, pos)
+    if g0 >= n || b[g0] != '{' {
+        out.push_bytes(b[orig_start..cmd_end])
+        return
+    }
+    let (ie, after, ok) = skip_balanced_braces(b, g0)
+    if !ok {
+        out.push_bytes(b[orig_start..cmd_end])
+        return
+    }
+    let ename = b[(g0 + 1u64)..ie]
+    pos = after
+
+    if !is_begin {
+        if env_stack.len() > env_base {
+            let top_ix = env_stack.len() - 1u64
+            let top_name: [u8] = env_stack[top_ix].raw_name
+            if std.bytes.eq(top_name, ename) {
+                out.push_str(env_stack[top_ix].close_seq)
+                let _ = env_stack.try_pop()
+                return
+            }
+        }
+        out.push_str("\\end{")
+        out.push_bytes(ename)
+        out.push_byte('}')
+        return
+    }
+
+    let ename_str = bytes_to_str_lossy_fast(ename)
+    match lookup_lowered_env(ename) {
+        .None => {
+            out.push_str("\\begin{")
+            out.push_bytes(ename)
+            out.push_byte('}')
+            env_stack.push(EnvFrame {
+                raw_name: ename_str.clone()
+                close_seq: "\\end{$ename_str}"
+                row_prefix: ""
+                brace_depth
+            })
+        }
+        .Some(.Aligned) => {
+            out.push_str("\\begin{aligned}")
+            env_stack.push(EnvFrame {
+                raw_name: move ename_str
+                close_seq: "\\end{aligned}"
+                row_prefix: ""
+                brace_depth
+            })
+        }
+        .Some(.AlignedArg) => {
+            pos = skip_braced_arg(b, pos)
+            out.push_str("\\begin{aligned}")
+            env_stack.push(EnvFrame {
+                raw_name: move ename_str
+                close_seq: "\\end{aligned}"
+                row_prefix: ""
+                brace_depth
+            })
+        }
+        .Some(.Gathered) => {
+            out.push_str("\\begin{matrix}\\displaystyle ")
+            env_stack.push(EnvFrame {
+                raw_name: move ename_str
+                close_seq: "\\end{matrix}"
+                row_prefix: "\\displaystyle "
+                brace_depth
+            })
+        }
+        .Some(.Equation) => {
+            out.push_byte('{')
+            env_stack.push(EnvFrame {
+                raw_name: move ename_str
+                close_seq: "}"
+                row_prefix: ""
+                brace_depth
+            })
+        }
+        .Some(.VMatrix) => {
+            pos = skip_opt_bracket_arg(b, pos)
+            out.push_str("\\left|\\begin{matrix}")
+            env_stack.push(EnvFrame {
+                raw_name: move ename_str
+                close_seq: "\\end{matrix}\\right|"
+                row_prefix: ""
+                brace_depth
+            })
+        }
+        .Some(.BigVMatrix) => {
+            pos = skip_opt_bracket_arg(b, pos)
+            out.push_str("\\left\\|\\begin{matrix}")
+            env_stack.push(EnvFrame {
+                raw_name: move ename_str
+                close_seq: "\\end{matrix}\\right\\|"
+                row_prefix: ""
+                brace_depth
+            })
+        }
+        .Some(.BMatrix) => {
+            pos = skip_opt_bracket_arg(b, pos)
+            out.push_str("\\left\\{\\begin{matrix}")
+            env_stack.push(EnvFrame {
+                raw_name: move ename_str
+                close_seq: "\\end{matrix}\\right\\}"
+                row_prefix: ""
+                brace_depth
+            })
+        }
+        .Some(.SmallMatrix) => {
+            out.push_str("{\\scriptstyle\\begin{matrix}\\scriptstyle ")
+            env_stack.push(EnvFrame {
+                raw_name: move ename_str
+                close_seq: "\\end{matrix}}"
+                row_prefix: "\\scriptstyle "
+                brace_depth
+            })
+        }
+        .Some(.Array) => {
+            pos = skip_opt_bracket_arg(b, pos)
+            pos = skip_braced_arg(b, pos)
+            out.push_str("\\begin{matrix}")
+            env_stack.push(EnvFrame {
+                raw_name: move ename_str
+                close_seq: "\\end{matrix}"
+                row_prefix: ""
+                brace_depth
+            })
+        }
+        .Some(.Subarray) => {
+            pos = skip_braced_arg(b, pos)
+            out.push_str("{\\scriptstyle\\begin{matrix}\\scriptstyle ")
+            env_stack.push(EnvFrame {
+                raw_name: move ename_str
+                close_seq: "\\end{matrix}}"
+                row_prefix: "\\scriptstyle "
+                brace_depth
+            })
+        }
+        .Some(.StarMatrix) => {
+            pos = skip_opt_bracket_arg(b, pos)
+            let base_env = if tex_eq(ename, "pmatrix*") { "pmatrix" }
+                else if tex_eq(ename, "bmatrix*") { "bmatrix" }
+                else { "matrix" }
+            out.push_str("\\begin{")
+            out.push_str(base_env)
+            out.push_byte('}')
+            env_stack.push(EnvFrame {
+                raw_name: move ename_str
+                close_seq: "\\end{$base_env}"
+                row_prefix: ""
+                brace_depth
+            })
+        }
+        .Some(.Cases) => {
+            out.push_str("\\begin{cases}")
+            env_stack.push(EnvFrame {
+                raw_name: move ename_str
+                close_seq: "\\end{cases}"
+                row_prefix: ""
+                brace_depth
+            })
+        }
+        .Some(.RCases) => {
+            out.push_str("\\left.\\begin{matrix}")
+            env_stack.push(EnvFrame {
+                raw_name: move ename_str
+                close_seq: "\\end{matrix}\\right\\}"
+                row_prefix: ""
+                brace_depth
+            })
+        }
+    }
+}
+
+/// Lower `\operatorname` / `\operatorname*`.
+@overflow(wrap)
+priv fn lower_operatorname_cmd(
+    b: [u8],
+    mut pos: u64,
+    depth: u64,
+    mut env_stack: Vec<EnvFrame>,
+    mut out: std.bytes.Bytes,
+) {
+    let n = b.len()
+    let p1 = skip_tex_ws_comments(b, pos)
+    if p1 < n && b[p1] == '*' { pos = p1 + 1u64 }
+    let g0 = skip_tex_ws_comments(b, pos)
+    if g0 < n && b[g0] == '{' {
+        let (ie, after, ok) = skip_balanced_braces(b, g0)
+        if ok {
+            let inner = b[(g0 + 1u64)..ie]
+            pos = after
+            if std.bytes.find_byte(inner, 0u64, inner.len(), '\\') < inner.len() {
+                let tmp_pos = g0 + 1u64
+                out.push_str("\\mathrm{")
+                let _ = lower_tex_subseq(b, mut tmp_pos, STOP_RBRACE, "", depth + 1u64, mut env_stack, mut out)
+                out.push_byte('}')
+            } else {
+                out.push_str("\\text{")
+                out.push_bytes(inner)
+                out.push_byte('}')
+            }
+            return
+        }
+    }
+    out.push_str("\\mathrm")
+}
+
+/// Lower manual delimiter sizing modifiers (`\big`, `\Big`, `\bigg`, `\Bigg`, + `l`/`r`/`m`).
+@overflow(wrap)
+priv fn lower_delim_mod_cmd(
+    b: [u8],
+    dmod: TexDelimModKind,
+    orig_start: u64,
+    cmd_end: u64,
+    mut pos: u64,
+    mut out: std.bytes.Bytes,
+) {
+    if scan_delim_token(b, pos) is .Some((ds, de)) {
+        pos = de
+        if de - ds == 1u64 && b[ds] == '.' {
+            return
+        }
+        if de - ds == 1u64 && b[ds] == '|' {
+            match dmod {
+                .Left => out.push_str("\\lvert ")
+                .Right => out.push_str("\\rvert ")
+                .Middle => out.push_str("\\mid ")
+                .Plain => out.push_byte('|')
+            }
+            return
+        }
+        if dmod == TexDelimModKind.Middle { out.push_str("\\;") }
+        out.push_bytes(b[ds..de])
+        if dmod == TexDelimModKind.Middle { out.push_str("\\;") }
+        return
+    }
+    out.push_bytes(b[orig_start..cmd_end])
+}
+
+/// Lower `\binom`, `\dbinom`, `\tbinom`.
+@overflow(wrap)
+priv fn lower_binom_cmd(
+    b: [u8],
+    cmd: [u8],
+    mut pos: u64,
+    depth: u64,
+    mut env_stack: Vec<EnvFrame>,
+    mut out: std.bytes.Bytes,
+) {
+    let a_buf = std.bytes.Bytes.with_capacity(24u64)
+    let b_buf = std.bytes.Bytes.with_capacity(24u64)
+    let ra = lower_one_arg(b, mut pos, depth, mut env_stack, mut a_buf)
+    if !ra.found || (ra.was_braced && !ra.closed) {
+        out.push_str("\\frac{")
+        out.push_bytes(a_buf.view_of())
+        return
+    }
+    let rb = lower_one_arg(b, mut pos, depth, mut env_stack, mut b_buf)
+    if !rb.found || (rb.was_braced && !rb.closed) {
+        out.push_str("\\frac{")
+        out.push_bytes(a_buf.view_of())
+        out.push_str("}{")
+        out.push_bytes(b_buf.view_of())
+        return
+    }
+    if tex_eq(cmd, "dbinom") {
+        out.push_str("\\begin{pmatrix}\\displaystyle ")
+        out.push_bytes(a_buf.view_of())
+        out.push_str(" \\\\ \\displaystyle ")
+        out.push_bytes(b_buf.view_of())
+        out.push_str("\\end{pmatrix}")
+    } else if tex_eq(cmd, "tbinom") {
+        out.push_str("{\\textstyle\\begin{pmatrix}\\scriptstyle ")
+        out.push_bytes(a_buf.view_of())
+        out.push_str(" \\\\ \\scriptstyle ")
+        out.push_bytes(b_buf.view_of())
+        out.push_str("\\end{pmatrix}}")
+    } else {
+        out.push_str("\\begin{pmatrix}")
+        out.push_bytes(a_buf.view_of())
+        out.push_str(" \\\\ ")
+        out.push_bytes(b_buf.view_of())
+        out.push_str("\\end{pmatrix}")
+    }
+}
+
+/// Lower extensible arrows (`\xrightarrow[below]{above}`, `\xleftarrow`, ...).
+@overflow(wrap)
+priv fn lower_xarrow_cmd(
+    b: [u8],
+    orig_start: u64,
+    cmd_end: u64,
+    base_arrow: str,
+    mut pos: u64,
+    depth: u64,
+    mut env_stack: Vec<EnvFrame>,
+    mut out: std.bytes.Bytes,
+) {
+    let n = b.len()
+    let has_below = false
+    let below_buf = std.bytes.Bytes.new()
+    let p1 = skip_tex_ws_comments(b, pos)
+    if p1 < n && b[p1] == '[' {
+        pos = p1 + 1u64
+        let closed_br = lower_tex_subseq(b, mut pos, STOP_RBRACKET, "", depth + 1u64, mut env_stack, mut below_buf)
+        if !closed_br {
+            out.push_byte('[')
+            out.push_bytes(below_buf.view_of())
+            return
+        }
+        let bv = below_buf.view_of()
+        let (blo, bhi) = ascii_trim_hws_bounds(bv, 0u64, bv.len())
+        has_below = blo < bhi
+    }
+    let above_buf = std.bytes.Bytes.new()
+    let ra = lower_one_arg(b, mut pos, depth, mut env_stack, mut above_buf)
+    if !ra.found {
+        out.push_bytes(b[orig_start..cmd_end])
+        return
+    }
+    if ra.was_braced && !ra.closed {
+        out.push_byte('{')
+        out.push_bytes(above_buf.view_of())
+        return
+    }
+    let av = above_buf.view_of()
+    let (alo, ahi) = ascii_trim_hws_bounds(av, 0u64, av.len())
+    let has_above = alo < ahi
+    if !has_above && !has_below {
+        out.push_str(base_arrow)
+    } else {
+        out.push_str("\\;\\begin{matrix}")
+        if has_above {
+            out.push_str("\\scriptstyle ")
+            out.push_bytes(av[alo..ahi])
+            out.push_str(" \\\\ ")
+        }
+        out.push_str(base_arrow)
+        if has_below {
+            out.push_str(" \\\\ \\scriptstyle ")
+            out.push_bytes(below_buf.view_of())
+        }
+        out.push_str("\\end{matrix}\\;")
+    }
+}
+
+/// Lower `\overbrace{body}[^{top}][_{bot}]` or `\underbrace{body}[_{bot}][^{top}]`.
+@overflow(wrap)
+priv fn lower_brace_decor(
+    b: [u8],
+    is_over: bool,
+    mut pos: u64,
+    depth: u64,
+    mut env_stack: Vec<EnvFrame>,
+    mut out: std.bytes.Bytes,
+) {
+    let body = std.bytes.Bytes.with_capacity(48u64)
+    let bres = lower_one_arg(b, mut pos, depth, mut env_stack, mut body)
+    if !bres.found {
+        out.push_str(if is_over { "\\overbrace" } else { "\\underbrace" })
+        return
+    }
+    if bres.was_braced && !bres.closed {
+        out.push_str(if is_over { "\\overline{" } else { "{" })
+        out.push_bytes(body.view_of())
+        return
+    }
+
+    let has_sup = false
+    let has_sub = false
+    let sup_buf = std.bytes.Bytes.new()
+    let sub_buf = std.bytes.Bytes.new()
+    let n = b.len()
+
+    for _ in 0u64..2u64 {
+        let p = skip_tex_ws_comments(b, pos)
+        if p >= n { break }
+        if b[p] == '^' && !has_sup {
+            pos = p + 1u64
+            let sres = lower_one_arg(b, mut pos, depth, mut env_stack, mut sup_buf)
+            if sres.was_braced && !sres.closed {
+                out.push_str("{")
+                out.push_bytes(body.view_of())
+                out.push_str("}^{")
+                out.push_bytes(sup_buf.view_of())
+                return
+            }
+            if sres.found { has_sup = true }
+        } else if b[p] == '_' && !has_sub {
+            pos = p + 1u64
+            let lres = lower_one_arg(b, mut pos, depth, mut env_stack, mut sub_buf)
+            if lres.was_braced && !lres.closed {
+                out.push_str("{")
+                out.push_bytes(body.view_of())
+                out.push_str("}_{")
+                out.push_bytes(sub_buf.view_of())
+                return
+            }
+            if lres.found { has_sub = true }
+        } else {
+            break
+        }
+    }
+
+    if !has_sup && !has_sub {
+        if is_over {
+            out.push_str("\\overline{")
+            out.push_bytes(body.view_of())
+            out.push_byte('}')
+        } else {
+            out.push_byte('{')
+            out.push_bytes(body.view_of())
+            out.push_byte('}')
+        }
+        return
+    }
+
+    out.push_str("\\begin{matrix}")
+    if has_sup {
+        out.push_str("\\scriptstyle ")
+        out.push_bytes(sup_buf.view_of())
+        out.push_str(" \\\\ ")
+    }
+    out.push_str("\\displaystyle ")
+    if is_over {
+        out.push_str("\\overline{")
+        out.push_bytes(body.view_of())
+        out.push_byte('}')
+    } else {
+        out.push_bytes(body.view_of())
+    }
+    if has_sub {
+        out.push_str(" \\\\ \\scriptstyle ")
+        if !is_over {
+            out.push_str("\\overline{")
+            out.push_bytes(sub_buf.view_of())
+            out.push_byte('}')
+        } else {
+            out.push_bytes(sub_buf.view_of())
+        }
+    }
+    out.push_str("\\end{matrix}")
+}
+
+/// Lower stacked script/decoration commands (`\substack`, `\overbrace`, `\underbrace`,
+/// `\overset`, `\stackrel`, `\underset`). Returns `true` if `cmd` was handled.
+@overflow(wrap)
+priv fn lower_script_stack_cmd(
+    b: [u8],
+    cmd: [u8],
+    orig_start: u64,
+    cmd_end: u64,
+    mut pos: u64,
+    depth: u64,
+    mut env_stack: Vec<EnvFrame>,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let n = b.len()
+    if tex_eq(cmd, "substack") {
+        let g0 = skip_tex_ws_comments(b, pos)
+        if g0 < n && b[g0] == '{' {
+            pos = g0 + 1u64
+            let sub_buf = std.bytes.Bytes.with_capacity(48u64)
+            let closed = lower_tex_subseq(b, mut pos, STOP_RBRACE, "\\scriptstyle ", depth + 1u64, mut env_stack, mut sub_buf)
+            if !closed {
+                out.push_byte('{')
+                out.push_bytes(sub_buf.view_of())
+                return true
+            }
+            out.push_str("{\\scriptstyle\\begin{matrix}\\scriptstyle ")
+            out.push_bytes(sub_buf.view_of())
+            out.push_str("\\end{matrix}}")
+            return true
+        }
+        out.push_bytes(b[orig_start..cmd_end])
+        return true
+    }
+
+    if tex_eq(cmd, "overbrace") || tex_eq(cmd, "underbrace") {
+        lower_brace_decor(b, tex_eq(cmd, "overbrace"), mut pos, depth, mut env_stack, mut out)
+        return true
+    }
+
+    if tex_eq(cmd, "overset") || tex_eq(cmd, "stackrel") || tex_eq(cmd, "underset") {
+        let is_over = !tex_eq(cmd, "underset")
+        let a_buf = std.bytes.Bytes.with_capacity(24u64)
+        let b_buf = std.bytes.Bytes.with_capacity(24u64)
+        let ra = lower_one_arg(b, mut pos, depth, mut env_stack, mut a_buf)
+        if !ra.found || (ra.was_braced && !ra.closed) {
+            out.push_byte('{')
+            out.push_bytes(a_buf.view_of())
+            return true
+        }
+        let rb = lower_one_arg(b, mut pos, depth, mut env_stack, mut b_buf)
+        if !rb.found || (rb.was_braced && !rb.closed) {
+            out.push_byte('{')
+            out.push_bytes(b_buf.view_of())
+            return true
+        }
+        out.push_str("\\begin{matrix}")
+        if is_over {
+            out.push_str("\\scriptstyle ")
+            out.push_bytes(a_buf.view_of())
+            out.push_str(" \\\\ ")
+            out.push_bytes(b_buf.view_of())
+        } else {
+            out.push_bytes(b_buf.view_of())
+            out.push_str(" \\\\ \\scriptstyle ")
+            out.push_bytes(a_buf.view_of())
+        }
+        out.push_str("\\end{matrix}")
+        return true
+    }
+
+    false
+}
+
+/// Emit lowered `\dot`, `\ddot`, `\acute`, `\grave`, `\breve`, `\check`, `\dddot`.
+@overflow(wrap)
+priv fn lower_comb_accent_cmd(
+    b: [u8],
+    cmd: [u8],
+    comb_cp: u32,
+    mut pos: u64,
+    depth: u64,
+    mut env_stack: Vec<EnvFrame>,
+    mut out: std.bytes.Bytes,
+) {
+    let n = b.len()
+    let p = skip_tex_ws_comments(b, pos)
+    if p >= n || b[p] == '}' {
+        out.push_byte('\\')
+        out.push_bytes(cmd)
+        return
+    }
+    // Fast baseline-preserving path for single ASCII letter or single Greek letter!
+    let inner_lo: u64 = p
+    let inner_hi: u64 = p
+    let after: u64 = p
+    let try_single = false
+    if b[p] == '{' {
+        let (ie, ae, ok) = skip_balanced_braces(b, p)
+        if ok {
+            let tlo = p + 1u64
+            let thi = ie
+            while tlo < thi && ascii_is_ws(b[tlo]) { tlo = tlo + 1u64 }
+            while thi > tlo && ascii_is_ws(b[thi - 1u64]) { thi = thi - 1u64 }
+            inner_lo = tlo
+            inner_hi = thi
+            after = ae
+            try_single = true
+        }
+    } else if tex_is_alpha(b[p]) {
+        inner_lo = p
+        inner_hi = p + 1u64
+        after = p + 1u64
+        try_single = true
+    } else if b[p] == '\\' && p + 1u64 < n && tex_is_alpha(b[p + 1u64]) {
+        let ce = p + 1u64
+        while ce < n && tex_is_alpha(b[ce]) { ce = ce + 1u64 }
+        inner_lo = p
+        inner_hi = ce
+        after = ce
+        try_single = true
+    }
+
+    if try_single && inner_lo < inner_hi {
+        if inner_hi - inner_lo == 1u64 && tex_is_alpha(b[inner_lo]) {
+            out.push_str("\\text{")
+            out.push_byte(b[inner_lo])
+            tex_push_utf8(mut out, comb_cp)
+            out.push_byte('}')
+            pos = after
+            return
+        }
+        if b[inner_lo] == '\\' && inner_lo + 1u64 < inner_hi {
+            let gname = b[(inner_lo + 1u64)..inner_hi]
+            if lookup_greek_scalar(gname) is .Some(gcp) {
+                out.push_str("\\text{")
+                tex_push_utf8(mut out, gcp)
+                tex_push_utf8(mut out, comb_cp)
+                out.push_byte('}')
+                pos = after
+                return
+            }
+        }
+    }
+
+    // Compound expression fallback (e.g. \dot{\vec{r}}): stack dot(s) neatly above body.
+    let body = std.bytes.Bytes.with_capacity(32u64)
+    let res = lower_one_arg(b, mut pos, depth, mut env_stack, mut body)
+    if !res.found {
+        out.push_byte('\\')
+        out.push_bytes(cmd)
+        return
+    }
+    if res.was_braced && !res.closed {
+        out.push_byte('{')
+        out.push_bytes(body.view_of())
+        return
+    }
+    let mark_sym = if comb_cp == 0x0308u32 { "\\cdot\\cdot" }
+        else if comb_cp == 0x20DBu32 { "\\cdots" }
+        else { "\\cdot" }
+    out.push_str("\\begin{matrix}\\scriptstyle ")
+    out.push_str(mark_sym)
+    out.push_str(" \\\\ ")
+    out.push_bytes(body.view_of())
+    out.push_str("\\end{matrix}")
+}
+
+/// Emit `\not` negation combined with the following relation token if recognized.
+@overflow(wrap)
+priv fn lower_not_cmd(b: [u8], mut pos: u64, mut out: std.bytes.Bytes) {
+    let n = b.len()
+    let p = skip_tex_ws_comments(b, pos)
+    if p >= n {
+        out.push_str("\\not")
+        return
+    }
+    if b[p] == '=' {
+        out.push_str("\\neq")
+        pos = p + 1u64
+        return
+    }
+    if b[p] == '<' {
+        out.push_str("≮")
+        pos = p + 1u64
+        return
+    }
+    if b[p] == '>' {
+        out.push_str("≯")
+        pos = p + 1u64
+        return
+    }
+    if b[p] == '\\' && p + 1u64 < n && tex_is_alpha(b[p + 1u64]) {
+        let ce = p + 1u64
+        while ce < n && tex_is_alpha(b[ce]) { ce = ce + 1u64 }
+        let nxt = b[(p + 1u64)..ce]
+        if lookup_not_relation(nxt) is .Some(mapped) {
+            out.push_str(mapped)
+            pos = ce
+            return
+        }
+    }
+    out.push_str("\\neg ")
+}
+
+/// Lower `\smash`, `\cfrac`, `\textcolor`, `\color`, phantoms/spacing, `\tag`, `\pmod`/`\pod`,
+/// `\sideset`, and `\genfrac`. Returns `true` if `cmd` was handled.
+@overflow(wrap)
+priv fn lower_smash_cfrac_color_cmd(
+    b: [u8],
+    cmd: [u8],
+    orig_start: u64,
+    cmd_end: u64,
+    mut pos: u64,
+    depth: u64,
+    mut env_stack: Vec<EnvFrame>,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let n = b.len()
+    if tex_eq(cmd, "smash") {
+        pos = skip_opt_bracket_arg(b, pos)
+        let _ = lower_emit_unwrapped_arg(b, mut pos, depth, mut env_stack, mut out)
+        return true
+    }
+    if tex_eq(cmd, "cfrac") {
+        pos = skip_opt_bracket_arg(b, pos)
+        out.push_str("\\dfrac")
+        return true
+    }
+    if tex_eq(cmd, "textcolor") {
+        pos = skip_braced_arg(b, pos)
+        let _ = lower_emit_unwrapped_arg(b, mut pos, depth, mut env_stack, mut out)
+        return true
+    }
+    if tex_eq(cmd, "color") || tex_eq(cmd, "vphantom") || tex_eq(cmd, "label") || tex_eq(cmd, "cline") {
+        pos = skip_braced_arg(b, pos)
+        return true
+    }
+    if tex_eq(cmd, "phantom") || tex_eq(cmd, "hphantom") || tex_eq(cmd, "hspace") {
+        if tex_eq(cmd, "hspace") && pos < n && b[pos] == '*' { pos = pos + 1u64 }
+        pos = skip_braced_arg(b, pos)
+        out.push_str("\\;")
+        return true
+    }
+    if tex_eq(cmd, "tag") {
+        let starred = false
+        let p1 = skip_tex_ws_comments(b, pos)
+        if p1 < n && b[p1] == '*' {
+            starred = true
+            pos = p1 + 1u64
+        }
+        let g0 = skip_tex_ws_comments(b, pos)
+        if g0 < n && b[g0] == '{' {
+            let (ie, ae, ok) = skip_balanced_braces(b, g0)
+            if ok {
+                out.push_str("\\quad\\text{")
+                if !starred { out.push_byte('(') }
+                out.push_bytes(b[(g0 + 1u64)..ie])
+                if !starred { out.push_byte(')') }
+                out.push_byte('}')
+                pos = ae
+            }
+        }
+        return true
+    }
+    if tex_eq(cmd, "pmod") || tex_eq(cmd, "pod") {
+        let is_pmod = tex_eq(cmd, "pmod")
+        let body = std.bytes.Bytes.with_capacity(24u64)
+        let rb = lower_one_arg(b, mut pos, depth, mut env_stack, mut body)
+        if !rb.found || (rb.was_braced && !rb.closed) {
+            out.push_byte('{')
+            out.push_bytes(body.view_of())
+            return true
+        }
+        out.push_str("\\quad(")
+        if is_pmod { out.push_str("\\mathrm{mod}\\; ") }
+        out.push_bytes(body.view_of())
+        out.push_byte(')')
+        return true
+    }
+    if tex_eq(cmd, "sideset") {
+        let l_buf = std.bytes.Bytes.new()
+        let r_buf = std.bytes.Bytes.new()
+        let _ = lower_one_arg(b, mut pos, depth, mut env_stack, mut l_buf)
+        let _ = lower_one_arg(b, mut pos, depth, mut env_stack, mut r_buf)
+        out.push_byte('{')
+        out.push_bytes(l_buf.view_of())
+        out.push_str("}{")
+        out.push_bytes(r_buf.view_of())
+        out.push_byte('}')
+        return true
+    }
+    if tex_eq(cmd, "genfrac") {
+        let ld = std.bytes.Bytes.new()
+        let rd = std.bytes.Bytes.new()
+        let th = std.bytes.Bytes.new()
+        let st = std.bytes.Bytes.new()
+        let num = std.bytes.Bytes.new()
+        let den = std.bytes.Bytes.new()
+        let r1 = lower_one_arg(b, mut pos, depth, mut env_stack, mut ld)
+        let r2 = lower_one_arg(b, mut pos, depth, mut env_stack, mut rd)
+        let r3 = lower_one_arg(b, mut pos, depth, mut env_stack, mut th)
+        let r4 = lower_one_arg(b, mut pos, depth, mut env_stack, mut st)
+        let r5 = lower_one_arg(b, mut pos, depth, mut env_stack, mut num)
+        let r6 = lower_one_arg(b, mut pos, depth, mut env_stack, mut den)
+        let _ = st
+        if !r1.found || !r2.found || !r3.found || !r4.found || !r5.found || !r6.found {
+            out.push_bytes(b[orig_start..cmd_end])
+            return true
+        }
+        let ldv = ld.view_of()
+        let rdv = rd.view_of()
+        let thv = th.view_of()
+        let barless = !thv.is_empty() && thv[0u64] == '0'
+        out.push_str("\\left")
+        if ldv.is_empty() { out.push_byte('.') } else { out.push_bytes(ldv) }
+        if barless {
+            out.push_str("\\begin{matrix}")
+            out.push_bytes(num.view_of())
+            out.push_str(" \\\\ ")
+            out.push_bytes(den.view_of())
+            out.push_str("\\end{matrix}")
+        } else {
+            out.push_str("\\frac{")
+            out.push_bytes(num.view_of())
+            out.push_str("}{")
+            out.push_bytes(den.view_of())
+            out.push_byte('}')
+        }
+        out.push_str("\\right")
+        if rdv.is_empty() { out.push_byte('.') } else { out.push_bytes(rdv) }
+        return true
+    }
+    false
+}
+
+/// Core single-cursor O(n) lowering loop.
+/// When `stop_kind` is `STOP_RBRACE` / `STOP_RBRACKET`, consumes the matching delimiter and returns `true`.
+@overflow(wrap)
+priv fn lower_tex_seq(
+    b: [u8],
+    mut pos: u64,
+    stop_kind: u8,
+    group_row_prefix: str,
+    depth: u64,
+    env_base: u64,
+    mut env_stack: Vec<EnvFrame>,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let n = b.len()
+    let brace_depth: u64 = 0u64
+
+    while pos < n && out.len() < MAX_TEX_NORM_OUT {
+        if depth >= MAX_TEX_NORM_DEPTH {
+            out.push_bytes(b[pos..n])
+            pos = n
+            return false
+        }
+        let c = b[pos]
+        if c == '%' {
+            let nl = std.bytes.find_byte(b, pos + 1u64, n, '\n')
+            let end = if nl < n { nl + 1u64 } else { n }
+            out.push_bytes(b[pos..end])
+            pos = end
+            continue
+        }
+        if c == '{' {
+            brace_depth = brace_depth + 1u64
+            out.push_byte('{')
+            pos = pos + 1u64
+            continue
+        }
+        if c == '}' {
+            if brace_depth == 0u64 && stop_kind == STOP_RBRACE {
+                pos = pos + 1u64
+                return true
+            }
+            if brace_depth > 0u64 { brace_depth = brace_depth - 1u64 }
+            out.push_byte('}')
+            pos = pos + 1u64
+            continue
+        }
+        if c == ']' && brace_depth == 0u64 && stop_kind == STOP_RBRACKET {
+            pos = pos + 1u64
+            return true
+        }
+        if c != '\\' {
+            out.push_byte(c)
+            pos = pos + 1u64
+            continue
+        }
+
+        // Backslash sequence at `pos`
+        if pos + 1u64 >= n {
+            out.push_byte('\\')
+            pos = n
+            break
+        }
+        let nb = b[pos + 1u64]
+
+        // Row break `\\`, optional `*`, optional `[<dim>]`, plus env/group row prefix injection.
+        if nb == '\\' {
+            out.push_str("\\\\")
+            pos = pos + 2u64
+            if pos < n && b[pos] == '*' {
+                pos = pos + 1u64
+            }
+            let ws = skip_tex_ws_comments(b, pos)
+            if ws < n && b[ws] == '[' {
+                let (ie, ae, ok) = skip_balanced_brackets(b, ws)
+                if ok && looks_like_tex_dim(b, ws + 1u64, ie) {
+                    pos = ae
+                }
+            }
+            if !next_is_env_or_group_close(b, pos) {
+                if env_stack.len() > env_base {
+                    let top = env_stack[env_stack.len() - 1u64]
+                    if brace_depth == top.brace_depth && !top.row_prefix.is_empty() {
+                        out.push_byte(' ')
+                        out.push_str(top.row_prefix)
+                    }
+                } else if brace_depth == 0u64 && !group_row_prefix.is_empty() {
+                    out.push_byte(' ')
+                    out.push_str(group_row_prefix)
+                }
+            }
+            continue
+        }
+
+        // `\>` medium space alias
+        if nb == '>' {
+            out.push_str("\\:")
+            pos = pos + 2u64
+            continue
+        }
+
+        // Non-alpha control symbol (`\{`, `\}`, `\|`, `\,`, `\;`, `\ `, `\%`, etc.)
+        if !tex_is_alpha(nb) {
+            let end = if pos + 2u64 <= n { pos + 2u64 } else { n }
+            out.push_bytes(b[pos..end])
+            pos = end
+            continue
+        }
+
+        // Alphabetic control sequence `\<cmd>`
+        let cmd_start = pos + 1u64
+        let ce = cmd_start
+        while ce < n && tex_is_alpha(b[ce]) { ce = ce + 1u64 }
+        let cmd = b[cmd_start..ce]
+        let orig_start = pos
+        pos = ce
+
+        // 1. Text commands (`\text`, `\textrm`, `\textbf`, `\textit`, `\texttt`, `\textnormal`, `\mbox`, ...)
+        if tex_eq(cmd, "text") || tex_eq(cmd, "textrm") || is_text_alias_cmd(cmd) {
+            out.push_str("\\text")
+            let g0 = skip_tex_ws_comments(b, pos)
+            if g0 < n && b[g0] == '{' {
+                let (_, after, _) = skip_balanced_braces(b, g0)
+                out.push_bytes(b[g0..after])
+                pos = after
+            }
+            continue
+        }
+
+        // 2. Environments (`\begin{...}` and `\end{...}`)
+        if tex_eq(cmd, "begin") || tex_eq(cmd, "end") {
+            lower_env_cmd(b, tex_eq(cmd, "begin"), orig_start, ce, brace_depth, env_base, mut pos, mut env_stack, mut out)
+            continue
+        }
+
+        // 3. Zero-arg stripped layout commands (`\hline`, `\hdashline`, `\notag`, `\nonumber`, ...)
+        if is_strip_zero_arg_cmd(cmd) {
+            continue
+        }
+
+        // 4. Math alphabets (`\mathcal`, `\mathscr`, `\mathfrak`, `\mathsf`, `\mathtt`)
+        if tex_eq(cmd, "mathcal") || tex_eq(cmd, "mathscr") || tex_eq(cmd, "mathfrak") || tex_eq(cmd, "mathsf") || tex_eq(cmd, "mathtt") {
+            let akind = if tex_eq(cmd, "mathfrak") { TexAlphaKind.Frak }
+                else if tex_eq(cmd, "mathsf") { TexAlphaKind.Sans }
+                else if tex_eq(cmd, "mathtt") { TexAlphaKind.Mono }
+                else { TexAlphaKind.Cal }
+            let arg_buf = std.bytes.Bytes.with_capacity(16u64)
+            let res = lower_one_arg(b, mut pos, depth, mut env_stack, mut arg_buf)
+            if !res.found {
+                out.push_bytes(b[orig_start..ce])
+                continue
+            }
+            let av = arg_buf.view_of()
+            if res.was_braced { out.push_byte('{') }
+            emit_alpha_transformed(av, 0u64, av.len(), akind, mut out)
+            if res.was_braced && res.closed { out.push_byte('}') }
+            continue
+        }
+
+        // 5. Bold / Blackboard / Italic aliases
+        if tex_eq(cmd, "boldsymbol") || tex_eq(cmd, "bm") {
+            out.push_str("\\mathbf")
+            continue
+        }
+        if tex_eq(cmd, "Bbb") || tex_eq(cmd, "mathbbm") {
+            out.push_str("\\mathbb")
+            continue
+        }
+        if tex_eq(cmd, "mathnormal") {
+            out.push_str("\\mathit")
+            continue
+        }
+
+        // 6. `\operatorname` / `\operatorname*`
+        if tex_eq(cmd, "operatorname") {
+            lower_operatorname_cmd(b, mut pos, depth, mut env_stack, mut out)
+            continue
+        }
+
+        // 7. Manual delimiter sizing modifiers (`\big`, `\Big`, `\bigg`, `\Bigg`, + `l`/`r`/`m`)
+        if lookup_delim_mod(cmd) is .Some(dmod) {
+            lower_delim_mod_cmd(b, dmod, orig_start, ce, mut pos, mut out)
+            continue
+        }
+
+        // 8. Binomials (`\binom`, `\dbinom`, `\tbinom`)
+        if tex_eq(cmd, "binom") || tex_eq(cmd, "dbinom") || tex_eq(cmd, "tbinom") {
+            lower_binom_cmd(b, cmd, mut pos, depth, mut env_stack, mut out)
+            continue
+        }
+
+        // 9. Stacked scripts & decorations (`\substack`, `\overbrace`, `\underbrace`, `\overset`, `\stackrel`, `\underset`)
+        if lower_script_stack_cmd(b, cmd, orig_start, ce, mut pos, depth, mut env_stack, mut out) {
+            continue
+        }
+
+        // 10. Extensible arrows (`\xrightarrow`, `\xleftarrow`, ...)
+        if lookup_xarrow_base(cmd) is .Some(base_arrow) {
+            lower_xarrow_cmd(b, orig_start, ce, base_arrow, mut pos, depth, mut env_stack, mut out)
+            continue
+        }
+
+        // 11. Wide accents & vector arrows
+        if tex_eq(cmd, "widehat") {
+            out.push_str("\\hat")
+            continue
+        }
+        if tex_eq(cmd, "widetilde") {
+            out.push_str("\\tilde")
+            continue
+        }
+        if tex_eq(cmd, "overrightarrow") {
+            out.push_str("\\vec")
+            continue
+        }
+        if tex_eq(cmd, "overleftarrow") {
+            let body = std.bytes.Bytes.with_capacity(24u64)
+            let rb = lower_one_arg(b, mut pos, depth, mut env_stack, mut body)
+            if !rb.found || (rb.was_braced && !rb.closed) {
+                out.push_str("\\vec{")
+                out.push_bytes(body.view_of())
+                continue
+            }
+            out.push_str("\\begin{matrix}\\scriptstyle \\leftarrow \\\\ ")
+            out.push_bytes(body.view_of())
+            out.push_str("\\end{matrix}")
+            continue
+        }
+
+        // 12. Combining accents (`\dot`, `\ddot`, `\dddot`, `\acute`, `\grave`, `\breve`, `\check`)
+        if lookup_comb_accent(cmd) is .Some(comb_cp) {
+            lower_comb_accent_cmd(b, cmd, comb_cp, mut pos, depth, mut env_stack, mut out)
+            continue
+        }
+
+        // 13. Unwrap 1-arg commands (`\boxed`, `\underline`, `\mathbin`, `\cancel`, ...)
+        if is_unwrap_one_arg_cmd(cmd) {
+            if !lower_emit_unwrapped_arg(b, mut pos, depth, mut env_stack, mut out) {
+                out.push_bytes(b[orig_start..ce])
+            }
+            continue
+        }
+
+        // 14. `\smash`, `\cfrac`, `\textcolor`, `\color`, phantoms, `\tag`, `\pmod`, `\sideset`, `\genfrac`
+        if lower_smash_cfrac_color_cmd(b, cmd, orig_start, ce, mut pos, depth, mut env_stack, mut out) {
+            continue
+        }
+
+        // 15. `\not`
+        if tex_eq(cmd, "not") {
+            lower_not_cmd(b, mut pos, mut out)
+            continue
+        }
+
+        // 16. Symbol & operator alias table
+        if lookup_tex_alias(cmd) is .Some(repl) {
+            out.push_str(repl)
+            continue
+        }
+
+        // 17. Pass native (or genuinely unknown) command through unchanged!
+        out.push_bytes(b[orig_start..ce])
+    }
+    false
+}
+
+/// Normalize AMS-LaTeX / KaTeX constructs into native `pkg/math/tex` syntax.
+/// Returns `.None` (ZERO heap allocations) when `src` already uses only native `pkg/math/tex`.
+pub fn normalize_latex(src: str) -> Option<str> {
+    let b: [u8] = src
+    if b.len() > MAX_TEX_NORM_OUT {
+        return .None
+    }
+    let (needs, has_middle) = scan_tex_needs_lowering(b)
+    if !needs {
+        return .None
+    }
+    if has_middle {
+        let mid_expanded = expand_middle_delims(b)
+        let mb: [u8] = mid_expanded
+        let out = std.bytes.Bytes.with_capacity(mb.len() + 64u64)
+        let pos: u64 = 0u64
+        let envs = Vec.new<EnvFrame>()
+        let _ = lower_tex_seq(mb, mut pos, STOP_TOP, "", 0u64, 0u64, mut envs, mut out)
+        return .Some(out.into_str_lossy())
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len() + 64u64)
+    let pos: u64 = 0u64
+    let envs = Vec.new<EnvFrame>()
+    let _ = lower_tex_seq(b, mut pos, STOP_TOP, "", 0u64, 0u64, mut envs, mut out)
+    .Some(out.into_str_lossy())
+}
+
+/// Parse LaTeX with full AMS-LaTeX / KaTeX compatibility lowering (zero-alloc fast path).
+pub fn parse_latex(src: str) -> math.tex.MathDoc fails { math.tex.ParseError } {
+    match normalize_latex(src) {
+        .Some(norm) => math.tex.parse(norm)?
+        .None => math.tex.parse(src)?
+    }
+}

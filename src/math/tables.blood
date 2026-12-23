@@ -1,0 +1,641 @@
+namespace bmd
+
+// ============================================================================
+// AMS-LaTeX / KaTeX Compatibility Lookup Tables & Unicode Math Alphanumerics
+//   - Strictly ASCII-sorted binary-searched symbol/operator alias table
+//   - Environment, delimiter, accent, arrow, and negation lookup helpers
+//   - Exact Unicode Mathematical Alphanumeric mapping with BMP Letterlike holes
+// ============================================================================
+
+@inline
+priv fn tex_is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+@inline
+priv fn tex_is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+@inline
+priv fn tex_eq(b: [u8], lit: [u8]) -> bool {
+    std.bytes.eq(b, lit)
+}
+
+@inline
+@overflow(wrap)
+priv fn tex_push_utf8_len(mut out: std.bytes.Bytes, cp_in: u32) -> u8 {
+    let cp = if (cp_in >= 0xD800u32 && cp_in <= 0xDFFFu32) || cp_in > 0x10FFFFu32 {
+        0xFFFDu32
+    } else {
+        cp_in
+    }
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+        1u8
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        2u8
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        3u8
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        4u8
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn tex_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    let _ = tex_push_utf8_len(mut out, cp)
+}
+
+pub struct TexAlias {
+    pub name: str
+    pub repl: str
+}
+
+// Strictly ASCII-sorted table of AMS-LaTeX / KaTeX symbol & operator aliases not in pkg/math/tex.
+pub const TEX_ALIASES: [TexAlias; 173] = [
+    TexAlias { name: "Aut", repl: "\\mathrm{Aut}" },
+    TexAlias { name: "Cap", repl: "⋒" },
+    TexAlias { name: "Corr", repl: "\\mathrm{Corr}" },
+    TexAlias { name: "Cov", repl: "\\mathrm{Cov}" },
+    TexAlias { name: "Cup", repl: "⋓" },
+    TexAlias { name: "Downarrow", repl: "⇓" },
+    TexAlias { name: "End", repl: "\\mathrm{End}" },
+    TexAlias { name: "GL", repl: "\\mathrm{GL}" },
+    TexAlias { name: "Hom", repl: "\\mathrm{Hom}" },
+    TexAlias { name: "Id", repl: "\\mathrm{Id}" },
+    TexAlias { name: "Longleftarrow", repl: "\\Leftarrow" },
+    TexAlias { name: "Longleftrightarrow", repl: "\\Leftrightarrow" },
+    TexAlias { name: "Longrightarrow", repl: "\\Rightarrow" },
+    TexAlias { name: "P", repl: "¶" },
+    TexAlias { name: "S", repl: "§" },
+    TexAlias { name: "SL", repl: "\\mathrm{SL}" },
+    TexAlias { name: "SO", repl: "\\mathrm{SO}" },
+    TexAlias { name: "SU", repl: "\\mathrm{SU}" },
+    TexAlias { name: "Tr", repl: "\\mathrm{Tr}" },
+    TexAlias { name: "Uparrow", repl: "⇑" },
+    TexAlias { name: "Updownarrow", repl: "⇕" },
+    TexAlias { name: "Var", repl: "\\mathrm{Var}" },
+    TexAlias { name: "amalg", repl: "⨿" },
+    TexAlias { name: "arcosh", repl: "\\mathrm{arcosh}" },
+    TexAlias { name: "arsinh", repl: "\\mathrm{arsinh}" },
+    TexAlias { name: "artanh", repl: "\\mathrm{artanh}" },
+    TexAlias { name: "backprime", repl: "‵" },
+    TexAlias { name: "barwedge", repl: "⊼" },
+    TexAlias { name: "because", repl: "∵" },
+    TexAlias { name: "beth", repl: "ℶ" },
+    TexAlias { name: "bigcirc", repl: "◯" },
+    TexAlias { name: "bigstar", repl: "★" },
+    TexAlias { name: "blacklozenge", repl: "⧫" },
+    TexAlias { name: "bowtie", repl: "⋈" },
+    TexAlias { name: "boxdot", repl: "⊡" },
+    TexAlias { name: "boxminus", repl: "⊟" },
+    TexAlias { name: "boxplus", repl: "⊞" },
+    TexAlias { name: "boxtimes", repl: "⊠" },
+    TexAlias { name: "cdotp", repl: "\\cdot" },
+    TexAlias { name: "checkmark", repl: "✓" },
+    TexAlias { name: "clubsuit", repl: "♣" },
+    TexAlias { name: "codim", repl: "\\mathrm{codim}" },
+    TexAlias { name: "coker", repl: "\\mathrm{coker}" },
+    TexAlias { name: "coloneq", repl: "≔" },
+    TexAlias { name: "coloneqq", repl: "≔" },
+    TexAlias { name: "complement", repl: "∁" },
+    TexAlias { name: "copyright", repl: "©" },
+    TexAlias { name: "csch", repl: "\\mathrm{csch}" },
+    TexAlias { name: "daleth", repl: "ℸ" },
+    TexAlias { name: "dashv", repl: "⊣" },
+    TexAlias { name: "degree", repl: "°" },
+    TexAlias { name: "diag", repl: "\\mathrm{diag}" },
+    TexAlias { name: "diagdown", repl: "╲" },
+    TexAlias { name: "diagup", repl: "╱" },
+    TexAlias { name: "diamondsuit", repl: "♢" },
+    TexAlias { name: "digamma", repl: "ϝ" },
+    TexAlias { name: "dotsb", repl: "\\cdots" },
+    TexAlias { name: "dotsc", repl: "\\ldots" },
+    TexAlias { name: "dotsi", repl: "\\cdots" },
+    TexAlias { name: "dotsm", repl: "\\cdots" },
+    TexAlias { name: "dotso", repl: "\\ldots" },
+    TexAlias { name: "enskip", repl: "\\;\\;" },
+    TexAlias { name: "enspace", repl: "\\;\\;" },
+    TexAlias { name: "eqcolon", repl: "≕" },
+    TexAlias { name: "eqqcolon", repl: "≕" },
+    TexAlias { name: "erf", repl: "\\mathrm{erf}" },
+    TexAlias { name: "erfc", repl: "\\mathrm{erfc}" },
+    TexAlias { name: "eth", repl: "ð" },
+    TexAlias { name: "frown", repl: "⌢" },
+    TexAlias { name: "geqslant", repl: "\\geq" },
+    TexAlias { name: "gimel", repl: "ℷ" },
+    TexAlias { name: "gt", repl: ">" },
+    TexAlias { name: "heartsuit", repl: "♡" },
+    TexAlias { name: "hslash", repl: "\\hbar" },
+    TexAlias { name: "id", repl: "\\mathrm{id}" },
+    TexAlias { name: "idotsint", repl: "\\int\\cdots\\int" },
+    TexAlias { name: "iiiint", repl: "⨌" },
+    TexAlias { name: "im", repl: "\\mathrm{im}" },
+    TexAlias { name: "impliedby", repl: "\\Leftarrow" },
+    TexAlias { name: "intercal", repl: "⊺" },
+    TexAlias { name: "lcm", repl: "\\mathrm{lcm}" },
+    TexAlias { name: "ldotp", repl: "." },
+    TexAlias { name: "leadsto", repl: "⇝" },
+    TexAlias { name: "leftarrowtail", repl: "↢" },
+    TexAlias { name: "leftharpoondown", repl: "↽" },
+    TexAlias { name: "leftharpoonup", repl: "↼" },
+    TexAlias { name: "leqslant", repl: "\\leq" },
+    TexAlias { name: "longleftarrow", repl: "\\leftarrow" },
+    TexAlias { name: "longleftrightarrow", repl: "\\leftrightarrow" },
+    TexAlias { name: "longmapsto", repl: "\\mapsto" },
+    TexAlias { name: "longrightarrow", repl: "\\rightarrow" },
+    TexAlias { name: "lozenge", repl: "◊" },
+    TexAlias { name: "lt", repl: "<" },
+    TexAlias { name: "ltimes", repl: "⋉" },
+    TexAlias { name: "maltese", repl: "✠" },
+    TexAlias { name: "measuredangle", repl: "∡" },
+    TexAlias { name: "medspace", repl: "\\:" },
+    TexAlias { name: "mho", repl: "℧" },
+    TexAlias { name: "ncong", repl: "≇" },
+    TexAlias { name: "nearrow", repl: "↗" },
+    TexAlias { name: "negthinspace", repl: "\\!" },
+    TexAlias { name: "ngeq", repl: "≱" },
+    TexAlias { name: "ngtr", repl: "≯" },
+    TexAlias { name: "nleq", repl: "≰" },
+    TexAlias { name: "nless", repl: "≮" },
+    TexAlias { name: "nmid", repl: "∤" },
+    TexAlias { name: "nparallel", repl: "∦" },
+    TexAlias { name: "nsim", repl: "≁" },
+    TexAlias { name: "nsubseteq", repl: "⊈" },
+    TexAlias { name: "nsupseteq", repl: "⊉" },
+    TexAlias { name: "nvDash", repl: "⊭" },
+    TexAlias { name: "nvdash", repl: "⊬" },
+    TexAlias { name: "nwarrow", repl: "↖" },
+    TexAlias { name: "oiiint", repl: "∰" },
+    TexAlias { name: "oiint", repl: "∯" },
+    TexAlias { name: "omicron", repl: "ο" },
+    TexAlias { name: "oslash", repl: "⊘" },
+    TexAlias { name: "pounds", repl: "£" },
+    TexAlias { name: "proj", repl: "\\mathrm{proj}" },
+    TexAlias { name: "rank", repl: "\\mathrm{rank}" },
+    TexAlias { name: "rightarrowtail", repl: "↣" },
+    TexAlias { name: "rightharpoondown", repl: "⇁" },
+    TexAlias { name: "rightharpoonup", repl: "⇀" },
+    TexAlias { name: "rightleftharpoons", repl: "⇌" },
+    TexAlias { name: "rightrightarrows", repl: "⇉" },
+    TexAlias { name: "rightsquigarrow", repl: "⇝" },
+    TexAlias { name: "rtimes", repl: "⋊" },
+    TexAlias { name: "searrow", repl: "↘" },
+    TexAlias { name: "sech", repl: "\\mathrm{sech}" },
+    TexAlias { name: "sign", repl: "\\mathrm{sign}" },
+    TexAlias { name: "smallsetminus", repl: "\\setminus" },
+    TexAlias { name: "smile", repl: "⌣" },
+    TexAlias { name: "softmax", repl: "\\mathrm{softmax}" },
+    TexAlias { name: "space", repl: "\\ " },
+    TexAlias { name: "spadesuit", repl: "♠" },
+    TexAlias { name: "span", repl: "\\mathrm{span}" },
+    TexAlias { name: "sphericalangle", repl: "∢" },
+    TexAlias { name: "sqcap", repl: "⊓" },
+    TexAlias { name: "sqcup", repl: "⊔" },
+    TexAlias { name: "sqsubset", repl: "⊏" },
+    TexAlias { name: "sqsubseteq", repl: "⊑" },
+    TexAlias { name: "sqsupset", repl: "⊐" },
+    TexAlias { name: "sqsupseteq", repl: "⊒" },
+    TexAlias { name: "subsetneq", repl: "⊊" },
+    TexAlias { name: "supp", repl: "\\mathrm{supp}" },
+    TexAlias { name: "supsetneq", repl: "⊋" },
+    TexAlias { name: "swarrow", repl: "↙" },
+    TexAlias { name: "textbackslash", repl: "\\backslash" },
+    TexAlias { name: "therefore", repl: "∴" },
+    TexAlias { name: "thickspace", repl: "\\;" },
+    TexAlias { name: "thinspace", repl: "\\," },
+    TexAlias { name: "tr", repl: "\\mathrm{tr}" },
+    TexAlias { name: "triangleq", repl: "≜" },
+    TexAlias { name: "twoheadleftarrow", repl: "↞" },
+    TexAlias { name: "twoheadrightarrow", repl: "↠" },
+    TexAlias { name: "updownarrow", repl: "↕" },
+    TexAlias { name: "uplus", repl: "⊎" },
+    TexAlias { name: "vDash", repl: "\\models" },
+    TexAlias { name: "var", repl: "\\mathrm{Var}" },
+    TexAlias { name: "varDelta", repl: "\\Delta" },
+    TexAlias { name: "varGamma", repl: "\\Gamma" },
+    TexAlias { name: "varLambda", repl: "\\Lambda" },
+    TexAlias { name: "varOmega", repl: "\\Omega" },
+    TexAlias { name: "varPhi", repl: "\\Phi" },
+    TexAlias { name: "varPi", repl: "\\Pi" },
+    TexAlias { name: "varPsi", repl: "\\Psi" },
+    TexAlias { name: "varSigma", repl: "\\Sigma" },
+    TexAlias { name: "varTheta", repl: "\\Theta" },
+    TexAlias { name: "varUpsilon", repl: "\\Upsilon" },
+    TexAlias { name: "varXi", repl: "\\Xi" },
+    TexAlias { name: "varkappa", repl: "ϰ" },
+    TexAlias { name: "veebar", repl: "⊻" },
+    TexAlias { name: "yen", repl: "¥" },
+]
+
+@overflow(wrap)
+priv fn lookup_tex_alias(name: [u8]) -> Option<str> {
+    if name.is_empty() { return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = TEX_ALIASES.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let key: [u8] = TEX_ALIASES[mid].name
+        match std.bytes.cmp(key, name) {
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+            .Equal => return .Some(TEX_ALIASES[mid].repl.clone())
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum TexEnvKind {
+    Aligned
+    AlignedArg
+    Gathered
+    Equation
+    VMatrix
+    BigVMatrix
+    BMatrix
+    SmallMatrix
+    Array
+    Subarray
+    StarMatrix
+    Cases
+    RCases
+}
+
+priv fn lookup_lowered_env(name: [u8]) -> Option<TexEnvKind> {
+    if name.is_empty() { return .None }
+    match name[0u64] {
+        'a' => {
+            if tex_eq(name, "align") || tex_eq(name, "align*") || tex_eq(name, "aligned*") { return .Some(.Aligned) }
+            if tex_eq(name, "alignat") || tex_eq(name, "alignat*") { return .Some(.AlignedArg) }
+            if tex_eq(name, "array") { return .Some(.Array) }
+            .None
+        }
+        'B' => {
+            if tex_eq(name, "Bmatrix") || tex_eq(name, "Bmatrix*") { return .Some(.BMatrix) }
+            .None
+        }
+        'b' => {
+            if tex_eq(name, "bmatrix*") { return .Some(.StarMatrix) }
+            .None
+        }
+        'c' => {
+            if tex_eq(name, "cases*") { return .Some(.Cases) }
+            .None
+        }
+        'd' => {
+            if tex_eq(name, "dcases") { return .Some(.Cases) }
+            if tex_eq(name, "displaymath") { return .Some(.Equation) }
+            .None
+        }
+        'e' => {
+            if tex_eq(name, "equation") || tex_eq(name, "equation*") { return .Some(.Equation) }
+            if tex_eq(name, "eqnarray") || tex_eq(name, "eqnarray*") { return .Some(.Aligned) }
+            .None
+        }
+        'f' => {
+            if tex_eq(name, "flalign") || tex_eq(name, "flalign*") { return .Some(.Aligned) }
+            .None
+        }
+        'g' => {
+            if tex_eq(name, "gather") || tex_eq(name, "gather*") || tex_eq(name, "gathered") { return .Some(.Gathered) }
+            .None
+        }
+        'm' => {
+            if tex_eq(name, "multline") || tex_eq(name, "multline*") { return .Some(.Gathered) }
+            if tex_eq(name, "matrix*") { return .Some(.StarMatrix) }
+            .None
+        }
+        'p' => {
+            if tex_eq(name, "pmatrix*") { return .Some(.StarMatrix) }
+            .None
+        }
+        'r' => {
+            if tex_eq(name, "rcases") { return .Some(.RCases) }
+            .None
+        }
+        's' => {
+            if tex_eq(name, "split") { return .Some(.Aligned) }
+            if tex_eq(name, "smallmatrix") { return .Some(.SmallMatrix) }
+            if tex_eq(name, "subarray") { return .Some(.Subarray) }
+            .None
+        }
+        'v' => {
+            if tex_eq(name, "vmatrix") || tex_eq(name, "vmatrix*") { return .Some(.VMatrix) }
+            .None
+        }
+        'V' => {
+            if tex_eq(name, "Vmatrix") || tex_eq(name, "Vmatrix*") { return .Some(.BigVMatrix) }
+            .None
+        }
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TexAlphaKind {
+    Cal
+    Frak
+    Sans
+    Mono
+}
+
+@derive(Copy, Eq)
+priv enum TexDelimModKind {
+    Plain
+    Left
+    Right
+    Middle
+}
+
+priv fn lookup_delim_mod(name: [u8]) -> Option<TexDelimModKind> {
+    if name.len() < 3u64 || name.len() > 5u64 { return .None }
+    let c0 = name[0u64]
+    if c0 != 'b' && c0 != 'B' { return .None }
+    if tex_eq(name, "big") || tex_eq(name, "Big") || tex_eq(name, "bigg") || tex_eq(name, "Bigg") {
+        return .Some(.Plain)
+    }
+    if tex_eq(name, "bigl") || tex_eq(name, "Bigl") || tex_eq(name, "biggl") || tex_eq(name, "Biggl") {
+        return .Some(.Left)
+    }
+    if tex_eq(name, "bigr") || tex_eq(name, "Bigr") || tex_eq(name, "biggr") || tex_eq(name, "Biggr") {
+        return .Some(.Right)
+    }
+    if tex_eq(name, "bigm") || tex_eq(name, "Bigm") || tex_eq(name, "biggm") || tex_eq(name, "Biggm") {
+        return .Some(.Middle)
+    }
+    .None
+}
+
+priv fn lookup_xarrow_base(name: [u8]) -> Option<str> {
+    if name.len() < 8u64 || name[0u64] != 'x' { return .None }
+    if tex_eq(name, "xrightarrow") { return .Some("\\rightarrow") }
+    if tex_eq(name, "xleftarrow") { return .Some("\\leftarrow") }
+    if tex_eq(name, "xleftrightarrow") { return .Some("\\leftrightarrow") }
+    if tex_eq(name, "xRightarrow") { return .Some("\\Rightarrow") }
+    if tex_eq(name, "xLeftarrow") { return .Some("\\Leftarrow") }
+    if tex_eq(name, "xLeftrightarrow") { return .Some("\\Leftrightarrow") }
+    if tex_eq(name, "xmapsto") { return .Some("\\mapsto") }
+    if tex_eq(name, "xhookrightarrow") { return .Some("\\hookrightarrow") }
+    if tex_eq(name, "xhookleftarrow") { return .Some("\\hookleftarrow") }
+    .None
+}
+
+priv fn lookup_comb_accent(name: [u8]) -> Option<u32> {
+    if name.len() < 3u64 || name.len() > 5u64 { return .None }
+    match name[0u64] {
+        'd' => {
+            if tex_eq(name, "dot") { .Some(0x0307u32) }
+            else if tex_eq(name, "ddot") { .Some(0x0308u32) }
+            else if tex_eq(name, "dddot") { .Some(0x20DBu32) }
+            else { .None }
+        }
+        'a' => if tex_eq(name, "acute") { .Some(0x0301u32) } else { .None }
+        'g' => if tex_eq(name, "grave") { .Some(0x0300u32) } else { .None }
+        'b' => if tex_eq(name, "breve") { .Some(0x0306u32) } else { .None }
+        'c' => if tex_eq(name, "check") { .Some(0x030Cu32) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn lookup_not_relation(name: [u8]) -> Option<str> {
+    if name.is_empty() { return .None }
+    if tex_eq(name, "in") { return .Some("\\notin") }
+    if tex_eq(name, "equiv") { return .Some("≢") }
+    if tex_eq(name, "approx") { return .Some("≉") }
+    if tex_eq(name, "sim") { return .Some("≁") }
+    if tex_eq(name, "simeq") { return .Some("≄") }
+    if tex_eq(name, "cong") { return .Some("≇") }
+    if tex_eq(name, "subset") { return .Some("⊄") }
+    if tex_eq(name, "subseteq") { return .Some("⊈") }
+    if tex_eq(name, "supset") { return .Some("⊅") }
+    if tex_eq(name, "supseteq") { return .Some("⊉") }
+    if tex_eq(name, "le") || tex_eq(name, "leq") || tex_eq(name, "leqslant") { return .Some("≰") }
+    if tex_eq(name, "ge") || tex_eq(name, "geq") || tex_eq(name, "geqslant") { return .Some("≱") }
+    if tex_eq(name, "mid") { return .Some("∤") }
+    if tex_eq(name, "parallel") { return .Some("∦") }
+    if tex_eq(name, "vdash") { return .Some("⊬") }
+    if tex_eq(name, "models") || tex_eq(name, "vDash") { return .Some("⊭") }
+    if tex_eq(name, "prec") { return .Some("⊀") }
+    if tex_eq(name, "succ") { return .Some("⊁") }
+    .None
+}
+
+priv fn is_text_alias_cmd(name: [u8]) -> bool {
+    if name.len() < 4u64 || name.len() > 10u64 { return false }
+    match name[0u64] {
+        't' => tex_eq(name, "textbf") || tex_eq(name, "textit") || tex_eq(name, "texttt")
+            || tex_eq(name, "textnormal") || tex_eq(name, "textup") || tex_eq(name, "textsf")
+        'm' => tex_eq(name, "mbox")
+        'h' => tex_eq(name, "hbox")
+        _ => false
+    }
+}
+
+priv fn is_strip_zero_arg_cmd(name: [u8]) -> bool {
+    if name.len() < 5u64 || name.len() > 10u64 { return false }
+    match name[0u64] {
+        'h' => tex_eq(name, "hline") || tex_eq(name, "hdashline")
+        'n' => tex_eq(name, "notag") || tex_eq(name, "nonumber")
+        'm' => tex_eq(name, "midrule") || tex_eq(name, "mathstrut")
+        't' => tex_eq(name, "toprule")
+        'b' => tex_eq(name, "bottomrule")
+        's' => tex_eq(name, "strut")
+        _ => false
+    }
+}
+
+priv fn is_unwrap_one_arg_cmd(name: [u8]) -> bool {
+    if name.len() < 5u64 || name.len() > 9u64 { return false }
+    match name[0u64] {
+        'b' => tex_eq(name, "boxed") || tex_eq(name, "bcancel")
+        'c' => tex_eq(name, "cancel")
+        'm' => tex_eq(name, "mathbin") || tex_eq(name, "mathrel") || tex_eq(name, "mathord")
+            || tex_eq(name, "mathopen") || tex_eq(name, "mathclose") || tex_eq(name, "mathpunct")
+            || tex_eq(name, "mathinner")
+        'u' => tex_eq(name, "underline")
+        'x' => tex_eq(name, "xcancel")
+        _ => false
+    }
+}
+
+priv fn is_valid_delim_cmd_name(name: [u8]) -> bool {
+    if name.len() == 1u64 {
+        let c = name[0u64]
+        return c == '{' || c == '}' || c == '|'
+    }
+    match name[0u64] {
+        'v' => tex_eq(name, "vert")
+        'V' => tex_eq(name, "Vert")
+        'l' => tex_eq(name, "lvert") || tex_eq(name, "lVert") || tex_eq(name, "langle") || tex_eq(name, "lfloor") || tex_eq(name, "lceil")
+        'r' => tex_eq(name, "rvert") || tex_eq(name, "rVert") || tex_eq(name, "rangle") || tex_eq(name, "rfloor") || tex_eq(name, "rceil")
+        'b' => tex_eq(name, "backslash")
+        _ => false
+    }
+}
+
+priv fn is_valid_delim_char(c: u8) -> bool {
+    c == '(' || c == ')' || c == '[' || c == ']' || c == '|' || c == '/' || c == '.'
+}
+
+priv fn is_lowered_special_cmd(name: [u8]) -> bool {
+    if name.is_empty() { return false }
+    if lookup_delim_mod(name) is .Some(_) { return true }
+    if lookup_xarrow_base(name) is .Some(_) { return true }
+    if lookup_comb_accent(name) is .Some(_) { return true }
+    if is_text_alias_cmd(name) || is_strip_zero_arg_cmd(name) || is_unwrap_one_arg_cmd(name) { return true }
+    match name[0u64] {
+        'B' => tex_eq(name, "Bbb")
+        'b' => tex_eq(name, "binom") || tex_eq(name, "boldsymbol") || tex_eq(name, "bm")
+        'c' => tex_eq(name, "cfrac") || tex_eq(name, "color") || tex_eq(name, "cline")
+        'd' => tex_eq(name, "dbinom")
+        'g' => tex_eq(name, "genfrac")
+        'h' => tex_eq(name, "hspace") || tex_eq(name, "hphantom")
+        'l' => tex_eq(name, "label")
+        'm' => tex_eq(name, "mathcal") || tex_eq(name, "mathscr") || tex_eq(name, "mathfrak")
+            || tex_eq(name, "mathsf") || tex_eq(name, "mathtt") || tex_eq(name, "middle")
+            || tex_eq(name, "mathbbm") || tex_eq(name, "mathnormal")
+        'n' => tex_eq(name, "not")
+        'o' => tex_eq(name, "overbrace") || tex_eq(name, "overset") || tex_eq(name, "operatorname")
+            || tex_eq(name, "overrightarrow") || tex_eq(name, "overleftarrow")
+        'p' => tex_eq(name, "pmod") || tex_eq(name, "pod") || tex_eq(name, "phantom")
+        's' => tex_eq(name, "substack") || tex_eq(name, "stackrel") || tex_eq(name, "smash") || tex_eq(name, "sideset")
+        't' => tex_eq(name, "tbinom") || tex_eq(name, "textcolor") || tex_eq(name, "tag")
+        'u' => tex_eq(name, "underbrace") || tex_eq(name, "underset")
+        'v' => tex_eq(name, "vphantom")
+        'w' => tex_eq(name, "widehat") || tex_eq(name, "widetilde")
+        _ => false
+    }
+}
+
+// --- Unicode Mathematical Alphanumeric Mapping (with exact Unicode BMP holes!) ---
+
+priv fn map_cal_char(c: u8) -> u32 {
+    if c >= 'A' && c <= 'Z' {
+        match c {
+            'B' => 0x212Cu32 // ℬ
+            'E' => 0x2130u32 // ℰ
+            'F' => 0x2131u32 // ℱ
+            'H' => 0x210Bu32 // ℋ
+            'I' => 0x2110u32 // ℐ
+            'L' => 0x2112u32 // ℒ
+            'M' => 0x2133u32 // ℳ
+            'R' => 0x211Bu32 // ℛ
+            _ => 0x1D49Cu32 + (c - 'A').to_u32()
+        }
+    } else if c >= 'a' && c <= 'z' {
+        match c {
+            'e' => 0x212Fu32 // ℯ
+            'g' => 0x210Au32 // ℊ
+            'o' => 0x2134u32 // ℴ
+            _ => 0x1D4B6u32 + (c - 'a').to_u32()
+        }
+    } else {
+        c.to_u32()
+    }
+}
+
+priv fn map_frak_char(c: u8) -> u32 {
+    if c >= 'A' && c <= 'Z' {
+        match c {
+            'C' => 0x212Du32 // ℭ
+            'H' => 0x210Cu32 // ℌ
+            'I' => 0x2111u32 // ℑ
+            'R' => 0x211Cu32 // ℜ
+            'Z' => 0x2128u32 // ℨ
+            _ => 0x1D504u32 + (c - 'A').to_u32()
+        }
+    } else if c >= 'a' && c <= 'z' {
+        0x1D51Eu32 + (c - 'a').to_u32()
+    } else {
+        c.to_u32()
+    }
+}
+
+priv fn map_sans_char(c: u8) -> u32 {
+    if c >= 'A' && c <= 'Z' {
+        0x1D5A0u32 + (c - 'A').to_u32()
+    } else if c >= 'a' && c <= 'z' {
+        0x1D5BAu32 + (c - 'a').to_u32()
+    } else if c >= '0' && c <= '9' {
+        0x1D7E2u32 + (c - '0').to_u32()
+    } else {
+        c.to_u32()
+    }
+}
+
+priv fn map_mono_char(c: u8) -> u32 {
+    if c >= 'A' && c <= 'Z' {
+        0x1D670u32 + (c - 'A').to_u32()
+    } else if c >= 'a' && c <= 'z' {
+        0x1D68Au32 + (c - 'a').to_u32()
+    } else if c >= '0' && c <= '9' {
+        0x1D7F6u32 + (c - '0').to_u32()
+    } else {
+        c.to_u32()
+    }
+}
+
+priv fn map_alpha_char(c: u8, kind: TexAlphaKind) -> u32 {
+    match kind {
+        .Cal => map_cal_char(c)
+        .Frak => map_frak_char(c)
+        .Sans => map_sans_char(c)
+        .Mono => map_mono_char(c)
+    }
+}
+
+priv fn lookup_greek_scalar(name: [u8]) -> Option<u32> {
+    if name.len() < 2u64 || name.len() > 10u64 { return .None }
+    match name[0u64] {
+        'a' => if tex_eq(name, "alpha") { .Some(0x03B1u32) } else { .None }
+        'b' => if tex_eq(name, "beta") { .Some(0x03B2u32) } else { .None }
+        'g' => if tex_eq(name, "gamma") { .Some(0x03B3u32) } else { .None }
+        'd' => if tex_eq(name, "delta") { .Some(0x03B4u32) } else { .None }
+        'e' => if tex_eq(name, "epsilon") { .Some(0x03F5u32) } else if tex_eq(name, "eta") { .Some(0x03B7u32) } else { .None }
+        'z' => if tex_eq(name, "zeta") { .Some(0x03B6u32) } else { .None }
+        't' => if tex_eq(name, "theta") { .Some(0x03B8u32) } else if tex_eq(name, "tau") { .Some(0x03C4u32) } else { .None }
+        'i' => if tex_eq(name, "iota") { .Some(0x03B9u32) } else { .None }
+        'k' => if tex_eq(name, "kappa") { .Some(0x03BAu32) } else { .None }
+        'l' => if tex_eq(name, "lambda") { .Some(0x03BBu32) } else { .None }
+        'm' => if tex_eq(name, "mu") { .Some(0x03BCu32) } else { .None }
+        'n' => if tex_eq(name, "nu") { .Some(0x03BDu32) } else { .None }
+        'x' => if tex_eq(name, "xi") { .Some(0x03BEu32) } else { .None }
+        'p' => if tex_eq(name, "pi") { .Some(0x03C0u32) } else if tex_eq(name, "phi") { .Some(0x03D5u32) } else if tex_eq(name, "psi") { .Some(0x03C8u32) } else { .None }
+        'r' => if tex_eq(name, "rho") { .Some(0x03C1u32) } else { .None }
+        's' => if tex_eq(name, "sigma") { .Some(0x03C3u32) } else { .None }
+        'u' => if tex_eq(name, "upsilon") { .Some(0x03C5u32) } else { .None }
+        'c' => if tex_eq(name, "chi") { .Some(0x03C7u32) } else { .None }
+        'o' => if tex_eq(name, "omega") { .Some(0x03C9u32) } else { .None }
+        'v' => {
+            if tex_eq(name, "varepsilon") { .Some(0x03B5u32) }
+            else if tex_eq(name, "varphi") { .Some(0x03C6u32) }
+            else if tex_eq(name, "vartheta") { .Some(0x03D1u32) }
+            else if tex_eq(name, "varrho") { .Some(0x03F1u32) }
+            else if tex_eq(name, "varpi") { .Some(0x03D6u32) }
+            else if tex_eq(name, "varsigma") { .Some(0x03C2u32) }
+            else { .None }
+        }
+        'G' => if tex_eq(name, "Gamma") { .Some(0x0393u32) } else { .None }
+        'D' => if tex_eq(name, "Delta") { .Some(0x0394u32) } else { .None }
+        'T' => if tex_eq(name, "Theta") { .Some(0x0398u32) } else { .None }
+        'L' => if tex_eq(name, "Lambda") { .Some(0x039Bu32) } else { .None }
+        'X' => if tex_eq(name, "Xi") { .Some(0x039Eu32) } else { .None }
+        'P' => if tex_eq(name, "Pi") { .Some(0x03A0u32) } else if tex_eq(name, "Phi") { .Some(0x03A6u32) } else if tex_eq(name, "Psi") { .Some(0x03A8u32) } else { .None }
+        'S' => if tex_eq(name, "Sigma") { .Some(0x03A3u32) } else { .None }
+        'U' => if tex_eq(name, "Upsilon") { .Some(0x03A5u32) } else { .None }
+        'O' => if tex_eq(name, "Omega") { .Some(0x03A9u32) } else { .None }
+        _ => .None
+    }
+}

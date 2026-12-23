@@ -1,0 +1,331 @@
+namespace bmd
+
+// ============================================================================
+// LaTeX Math Layout, AMS-LaTeX Lowering, Diagnostics & Prebaked Glyph Tests
+// ============================================================================
+
+test "lays out latex math with fraction rule and symbols" {
+    let res = layout_math_block("x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}", 20.0)
+    match res {
+        .Ready { boxed } => {
+            assert boxed.width > 10.0
+            assert boxed.height > 5.0
+            assert boxed.items.len() > 5u64
+            let saw_rule = false
+            for item in boxed.items {
+                if item is .Rule { .. } { saw_rule = true }
+            }
+            assert saw_rule
+        }
+        .Failed { .. } | .Pending => assert false
+    }
+}
+
+test "latex lowering fast path, alias table invariant, and AMS-LaTeX constructs across GUI, HTML, and ANSI" {
+    for i in 1u64..TEX_ALIASES.len() {
+        let prev: [u8] = TEX_ALIASES[i - 1u64].name
+        let cur: [u8] = TEX_ALIASES[i].name
+        assert std.bytes.cmp(prev, cur) is .Less
+    }
+
+    // Native pkg/math/tex inputs take the zero-allocation fast path (.None).
+    assert normalize_latex(r#"x^2 + \frac{a}{b} + \sum_{i=1}^{n} \alpha_i"#) is .None
+    assert normalize_latex(r#"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}"#) is .None
+    assert normalize_latex(r#"\mathbb{C} \supset \mathbb{R} \supset \mathbb{Z}"#) is .None
+
+    // Comprehensive AMS-LaTeX / KaTeX construct matrix: every item must parse AND lay out cleanly.
+    let samples = [
+        // Environments
+        r#"\begin{align} \mathcal{L}(\theta) &= -\frac{1}{N} \sum_{i=1}^{N} y_i \log \hat{y}_i \\ \theta_{t+1} &= \theta_t - \eta \nabla_\theta \mathcal{L}(\theta_t) \end{align}"#,
+        r#"\begin{align*} a &= b + c \\[4pt] d &= e + f \end{align*}"#,
+        r#"\begin{aligned*} x &= 1 \\ y &= 2 \end{aligned*}"#,
+        r#"\begin{gather} E^2 = (pc)^2 + (m_0 c^2)^2 \\ \Delta x \, \Delta p \ge \frac{\hbar}{2} \end{gather}"#,
+        r#"\begin{gathered} a + b = c \\ d + e = f \end{gathered}"#,
+        r#"\begin{equation} e^{i\pi} + 1 = 0 \end{equation}"#,
+        r#"\begin{equation*} \begin{split} A &= B + C \\ &= D \end{split} \end{equation*}"#,
+        r#"\begin{vmatrix} a & b \\ c & d \end{vmatrix} = ad - bc"#,
+        r#"\begin{Vmatrix} u_1 \\ u_2 \end{Vmatrix} = \sqrt{u_1^2 + u_2^2}"#,
+        r#"\begin{Bmatrix} n \\ k \end{Bmatrix} + \begin{smallmatrix} 1 & 0 \\ 0 & 1 \end{smallmatrix}"#,
+        r#"\left[ \begin{array}{l|c:r} x_1 & x_2 & b_1 \\ \hline a_{21} & a_{22} & b_2 \\ \hdashline c_1 & c_2 & b_3 \end{array} \right]"#,
+        // Commands & delimiters
+        r#"\sum_{\substack{0 \le i \le m \\ 0 < j < n}} \binom{m}{i} \dbinom{n}{j} \tbinom{k}{1}"#,
+        r#"\left\{ \frac{x^2}{y^2} \;\middle|\; x > 0 \right\} + \left\langle \psi \middle\| \hat{H} \middle/ \phi \right\rangle"#,
+        r#"\Bigg( \bigg[ \Big\{ \big| x + y \big| \Big\} \bigg] \Bigg) + \bigl[0, 1\bigr) + \Big|_{x=0} + \bigm| \Bigm| \biggm| \Biggm|"#,
+        // Math alphabets & text commands (with Unicode BMP holes)
+        r#"\mathcal{H}\mathcal{L}\mathcal{F}\mathcal{R}\mathcal{E}\mathcal{B}\mathcal{M}\mathcal{I} \in \mathfrak{C}\mathfrak{H}\mathfrak{I}\mathfrak{R}\mathfrak{Z}\mathfrak{g}"#,
+        r#"\mathsf{T} = \mathtt{0xFF} + \boldsymbol{\theta} + \bm{\nabla} + \operatorname{argmin}_x f(x) + \operatorname*{lim}_{n} x_n"#,
+        r#"\textbf{bold} + \textit{ital} + \texttt{code} + \textnormal{norm}"#,
+        // Decorations & extensible arrows
+        r#"\overbrace{\oint_S \vec{E} \cdot \hat{n}\, dA}^{\text{electric flux}} = \underbrace{\frac{q_{\text{enc}}}{\varepsilon_0}}_{\text{enclosed charge}}"#,
+        r#"X_n \xrightarrow[n \to \infty]{a.s.} X \xleftarrow[g]{h} Y \xrightarrow{f} Z \overbrace{a+b} + \underbrace{c+d}"#,
+        r#"\widehat{xy} + \widetilde{uv} + \underline{A + B} + \dot{x} + \ddot{y} + \dot{\theta} + \boxed{E = mc^2} + \overset{!}{=} + \underset{x}{\min}"#,
+        // Symbols & aliases
+        r#"A \iff B \implies C \impliedby D \colon \varnothing \subset \varepsilon \varphi \land \lor \lnot \gets \to \leqslant \geqslant \coloneqq \therefore \because \not= \not\in \lt \gt \pmod{n}"#,
+    ]
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        assert layout_math_block(s, 20.0) is .Ready { boxed } && boxed.width > 0.0
+        assert layout_math_inline(s, 15.0) is .Ready { boxed } && boxed.width > 0.0
+        let _ = parse_latex(s)?
+    }
+
+    // Verify Unicode BMP holes & HTML/ANSI output fidelity.
+    let doc_src = r#"$$
+\begin{align}
+\mathcal{H}\mathcal{L}\mathcal{F}\mathcal{R}\mathcal{E}\mathcal{B}\mathcal{M} &\in \mathfrak{C}\mathfrak{H}\mathfrak{I}\mathfrak{R}\mathfrak{Z}\mathfrak{g} \\
+\binom{n}{k} \implies \mathsf{T} &= \mathtt{0xFF} \colon \varnothing
+\end{align}
+$$
+"#
+    let html = render_html_standalone("AMS", doc_src, true)
+    assert html.contains("<div class=\"bmd-math-display\"><math")
+    assert html.contains("<mtable")
+    assert !html.contains("class=\"bmd-math-fallback\"")
+    assert html.contains("ℋ") && html.contains("ℒ") && html.contains("ℱ") && html.contains("ℛ")
+    assert html.contains("ℰ") && html.contains("ℬ") && html.contains("ℳ")
+    assert html.contains("ℭ") && html.contains("ℌ") && html.contains("ℑ") && html.contains("ℜ") && html.contains("ℨ")
+
+    let ansi = render_terminal(doc_src, 90u64)
+    assert ansi.contains("ℋ") && ansi.contains("ℒ") && ansi.contains("⇒") && ansi.contains("∅")
+    assert !ansi.contains("\\mathcal") && !ansi.contains("\\binom") && !ansi.contains("\\implies")
+}
+
+test "fenced math, latex, and tex blocks render with parity across GUI, HTML, and ANSI including TeX comments" {
+    // Document with ZERO dollar signs: only fenced math/latex/tex blocks + nested literal 5-backtick fence.
+    let src = "```math\n% TeX comment inside math fence must be ignored\n\\mathbb{C} \\supset \\mathbb{R} \\supset \\mathbb{Z}\n```\n\n```latex\n\\begin{align}\n\\mathcal{L}(\\theta) &= x^2 \\\\\n\\theta_1 &= \\theta_0\n\\end{align}\n```\n\n```tex\n\\begin{gathered}\nE = mc^2 \\\\\na \\implies b\n\\end{gathered}\n```\n\n~~~math\n\\binom{n}{k} + \\overbrace{x + y}^{\\text{sum}}\n~~~\n\n`````markdown\n```math\n\\literal_inside_code_block\n```\n`````\n"
+    let doc = parse_document_lazy(src)
+    assert doc.math_count == 4u64
+
+    let html = render_html_standalone("FencedMath", src, true)
+    assert html.contains(".bmd-math-display")
+    assert !html.contains("class=\"bmd-math-fallback\"")
+    assert !html.contains("TeX comment inside math fence")
+    assert html.contains("ℂ") && html.contains("ℒ") && html.contains("⇒")
+    // All 4 fences render as MathML display blocks, NOT <pre><code>.
+    assert count_substr(html, "<div class=\"bmd-math-display\"><math") == 4u64
+    // The 5-backtick outer fence must preserve the literal ```math example inside <code>.
+    assert html.contains("\\literal_inside_code_block")
+
+    let ansi = render_terminal(src, 88u64)
+    assert ansi.contains("ℂ") && ansi.contains("ℒ") && ansi.contains("⇒") && ansi.contains("E = mc²")
+    assert !ansi.contains("TeX comment inside math fence")
+    assert ansi.contains("\\literal_inside_code_block")
+
+    // % comments inside $$...$$ work cleanly in GUI, HTML, and ANSI too.
+    let dollar_pct = r#"$$
+% comment inside display dollar math
+\alpha + \beta = \gamma
+$$
+"#
+    assert parse_document_lazy(dollar_pct).math_count == 1u64
+    let d_html = render_html_standalone("Pct", dollar_pct, true)
+    assert d_html.contains("<div class=\"bmd-math-display\"><math") && !d_html.contains("comment inside display")
+    let d_ansi = render_terminal(dollar_pct, 80u64)
+    assert d_ansi.contains("α + β = γ") && !d_ansi.contains("comment inside display")
+}
+
+test "examples/stress-extreme.md passes all 24 valid math blocks and reports structured diagnostics on all 5 broken blocks" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("examples/stress-extreme.md")?
+        let state = make_viewer_state("stress-extreme.md", "examples/stress-extreme.md", src.clone(), true)
+        // Section 4 has 24 valid display math blocks (4.1–4.10) + 5 deliberately broken blocks (4.11) = 29 total.
+        ensure_block_assets(mut state, 0u64, state.doc.blocks.len())
+        assert state.math_assets.len() == 29u64
+        for i in 0u64..24u64 {
+            assert state.math_assets[i] is .Ready { boxed } && boxed.width > 0.0
+        }
+        // Section 4.10 wide equation (index 23) lays out > 1,200 pt naturally before GUI responsive scaling.
+        assert state.math_assets[23u64] is .Ready { boxed } && boxed.width > 1200.0
+
+        // Section 4.11's 5 deliberately broken equations MUST fail with structured diagnostic cards.
+        for i in 24u64..29u64 {
+            match state.math_assets[i] {
+                .Failed { title, message, preview } => {
+                    assert title.starts_with("LaTeX")
+                    assert message.contains("Line ")
+                    assert !preview.is_empty()
+                }
+                _ => assert false
+            }
+        }
+        // Spot-check specific diagnostics across all 5 Section 4.11 broken equations.
+        assert state.math_assets[24u64] is .Failed { message, .. } && message.contains("Unclosed '{' group")
+        assert state.math_assets[25u64] is .Failed { message, .. } && message.contains("Unclosed '\\left'")
+        assert state.math_assets[26u64] is .Failed { message, preview, .. }
+            && message.contains("Unknown LaTeX command") && message.contains("\\totallyfakecommand")
+            && preview.contains("\\totallyfakecommand")
+        assert state.math_assets[27u64] is .Failed { message, .. } && message.contains("Duplicate subscript or superscript")
+        assert state.math_assets[28u64] is .Failed { message, .. } && message.contains("Unclosed '\\begin' environment")
+
+        // Verify HTML export renders all 24 valid display math blocks cleanly as MathML.
+        let html = render_html_standalone("Stress Extreme", src, true)
+        assert count_substr(html, "<div class=\"bmd-math-display\"><math") == 24u64
+        // Only the 5 broken Section 4.11 display blocks emit bmd-math-fallback.
+        assert count_substr(html, "class=\"bmd-math-fallback\"") == 5u64
+    }
+}
+
+test "latex normalizer preserves malformed parse errors and stays bounded O(n) on pathological inputs" {
+    let broken = [
+        r#"\frac{a + b}{c + d"#,
+        r#"\left( x^2 + y^2"#,
+        r#"\totallyfakecommand{1}{2} + \anotherfake"#,
+        r#"x^a^b + y_1_2"#,
+        r#"\begin{pmatrix} 1 & 2 \\ 3 & 4"#,
+        r#"\begin{align} x &= 1"#,
+        r#"\begin{align} x &= 1 \end{pmatrix}"#,
+        r#"\middle| x"#,
+        r#"\begin{unknownenv} x \end{unknownenv}"#,
+        r#"\mathcal{x"#,
+        r#"\binom{a}"#,
+    ]
+    for i in 0u64..broken.len() {
+        let parse_failed = try {
+            let _ = parse_latex(broken[i])?
+            false
+        } catch {
+            math.tex.ParseError { .. } => true
+        }
+        assert parse_failed
+        assert layout_math_block(broken[i], 20.0) is .Failed { title, message, preview }
+            && !title.is_empty() && !message.is_empty() && !preview.is_empty()
+    }
+
+    // Pathological stress inputs: deep braces, nested \mathcal, nested \binom, repeated \middle|, nested \xrightarrow.
+    let deep_braces = std.bytes.Bytes.with_capacity(4008u64)
+    for _ in 0u64..2000u64 { deep_braces.push_byte('{') }
+    deep_braces.push_byte('x')
+    for _ in 0u64..2000u64 { deep_braces.push_byte('}') }
+    let _ = try { let _ = parse_latex(deep_braces.into_str_lossy())?; true } catch { math.tex.ParseError { .. } => false }
+
+    let deep_cal = std.bytes.Bytes.with_capacity(2400u64)
+    for _ in 0u64..200u64 { deep_cal.push_str("\\mathcal{") }
+    deep_cal.push_byte('F')
+    for _ in 0u64..200u64 { deep_cal.push_byte('}') }
+    let _ = try { let _ = parse_latex(deep_cal.into_str_lossy())?; true } catch { math.tex.ParseError { .. } => false }
+
+    let deep_binom = std.bytes.Bytes.with_capacity(2400u64)
+    for _ in 0u64..150u64 { deep_binom.push_str("\\binom{a}{") }
+    deep_binom.push_byte('b')
+    for _ in 0u64..150u64 { deep_binom.push_byte('}') }
+    let _ = try { let _ = parse_latex(deep_binom.into_str_lossy())?; true } catch { math.tex.ParseError { .. } => false }
+
+    let many_mid = std.bytes.Bytes.with_capacity(5000u64)
+    many_mid.push_str("\\left( x ")
+    for _ in 0u64..500u64 { many_mid.push_str("\\middle| y ") }
+    many_mid.push_str("\\right)")
+    let _ = try { let _ = parse_latex(many_mid.into_str_lossy())?; true } catch { math.tex.ParseError { .. } => false }
+
+    let deep_arrow = std.bytes.Bytes.with_capacity(3200u64)
+    for _ in 0u64..200u64 { deep_arrow.push_str("\\xrightarrow[a]{") }
+    deep_arrow.push_byte('f')
+    for _ in 0u64..200u64 { deep_arrow.push_byte('}') }
+    let _ = try { let _ = parse_latex(deep_arrow.into_str_lossy())?; true } catch { math.tex.ParseError { .. } => false }
+}
+
+test "automated validator: big math operators never over-scale or overlap adjacent glyphs" {
+    let cases = [
+        r#"\bigoplus_{i=1}^{m} \bigotimes_{j=1}^{n} V_{i,j}, \qquad \sum_{i=1}^{n} x_i = \int_0^1 f(t)\,dt"#,
+        r#"\bigodot_{k=1}^{p} \bigoplus_{i=1}^{m} \bigotimes_{j=1}^{n} W_{i,j,k}"#,
+        r#"\iint_D f(x,y)\,dA + \iiint_V g(x,y,z)\,dV + \oint_C \vec{F}\cdot d\vec{r}"#,
+        r#"\bigcup_{i=1}^{n} A_i \cap \bigcap_{j=1}^{m} B_j"#,
+    ]
+    for ci in 0u64..cases.len() {
+        match layout_math_block(cases[ci], 20.0) {
+            .Ready { boxed } => audit_math_box_no_overlap(boxed, 20.0)
+            .Failed { .. } | .Pending => assert false
+        }
+        match layout_math_inline(cases[ci], 15.0) {
+            .Ready { boxed } => audit_math_box_no_overlap(boxed, 15.0)
+            .Failed { .. } | .Pending => assert false
+        }
+    }
+
+    // Explicit Section 4.6 check: verify ⨁, ⨂, and V are strictly separated left-to-right.
+    match layout_math_block(cases[0u64], 20.0) {
+        .Ready { boxed } => {
+            let x_oplus: f32 = -1.0
+            let sz_oplus: f32 = 0.0
+            let x_otimes: f32 = -1.0
+            let sz_otimes: f32 = 0.0
+            let x_v: f32 = -1.0
+            for i in 0u64..boxed.items.len() {
+                if boxed.items[i] is .Glyph { x, size, codepoint, .. } {
+                    if codepoint == 0x2A01u32 { x_oplus = x; sz_oplus = size }
+                    else if codepoint == 0x2A02u32 { x_otimes = x; sz_otimes = size }
+                    else if (codepoint == 0x1D449u32 || codepoint == 0x56u32) && x_v < 0.0 { x_v = x }
+                }
+            }
+            assert x_oplus >= 0.0 && x_otimes > x_oplus && x_v > x_otimes
+            assert sz_oplus <= 36.0 && sz_otimes <= 36.0
+            assert x_otimes >= x_oplus + bmd_math_glyph_metrics(0x2A01u32).advance * sz_oplus - 0.5
+            assert x_v >= x_otimes + bmd_math_glyph_metrics(0x2A02u32).advance * sz_otimes - 0.5
+        }
+        .Failed { .. } | .Pending => assert false
+    }
+
+    // Sweep EVERY display & inline math block in stress.md and stress-extreme.md.
+    provide { std.sys.Host } {
+        let paths = ["examples/stress.md", "examples/stress-extreme.md"]
+        for pi in 0u64..paths.len() {
+            let src = std.sys.Fs.read_text(paths[pi])?
+            let doc = parse_document_lazy(src)
+            for bi in 0u64..doc.blocks.len() {
+                if doc.blocks[bi] is .Math { source, .. } {
+                    if layout_math_block(source, 20.0) is .Ready { boxed } {
+                        audit_math_box_no_overlap(boxed, 20.0)
+                    }
+                }
+            }
+            for mi in 0u64..doc.inline_math.len() {
+                if layout_math_inline(doc.inline_math[mi].source, 15.0) is .Ready { boxed } {
+                    audit_math_box_no_overlap(boxed, 15.0)
+                }
+            }
+        }
+    }
+}
+
+test "perf invariant: prebake_math_glyphs matches std.text.from_scalar across ASCII, Greek, N-ary ops, and SMP glyphs" {
+    let expr = r#"\frac{\alpha \pm \beta + \Gamma_0}{2x + 1} = \bigoplus_{i=1}^{m} \bigotimes_{j=1}^{n} \mathcal{H}\mathcal{A}(\mathfrak{g}\mathfrak{C}) + \mathsf{T}"#
+    let saw_1b = false
+    let saw_2b = false
+    let saw_3b = false
+    let saw_4b = false
+    let saw_non_glyph = false
+
+    for pass in 0u64..2u64 {
+        let asset = if pass == 0u64 { layout_math_block(expr, 20.0) } else { layout_math_inline(expr, 15.0) }
+        match asset {
+            .Ready { boxed } => {
+                let prebaked = prebake_math_glyphs(boxed)
+                assert prebaked.offsets.len() == boxed.items.len()
+                assert prebaked.lens.len() == boxed.items.len()
+                for i in 0u64..boxed.items.len() {
+                    match boxed.items[i] {
+                        .Glyph { codepoint, .. } => {
+                            let off = prebaked.offsets[i].to_u64()
+                            let glen = prebaked.lens[i].to_u64()
+                            assert glen >= 1u64 && glen <= 4u64
+                            assert off + glen <= prebaked.text.len()
+                            let expected = std.text.from_scalar(codepoint)
+                            assert prebaked.text[off..(off + glen)] == expected
+                            if glen == 1u64 { saw_1b = true }
+                            else if glen == 2u64 { saw_2b = true }
+                            else if glen == 3u64 { saw_3b = true }
+                            else if glen == 4u64 { saw_4b = true }
+                        }
+                        _ => {
+                            saw_non_glyph = true
+                            assert prebaked.offsets[i] == 0u32
+                            assert prebaked.lens[i] == 0u8
+                        }
+                    }
+                }
+            }
+            .Failed { .. } | .Pending => assert false
+        }
+    }
+
+    assert saw_1b && saw_2b && saw_3b && saw_4b && saw_non_glyph
+}

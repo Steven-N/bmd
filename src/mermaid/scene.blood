@@ -1,0 +1,629 @@
+namespace bmd
+
+// ============================================================================
+// Mermaid Vector Scene Model, Semantic Color Roles, Re-Tinting & Text Metrics
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct MmdPt {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+@inline
+pub fn MmdPt.new(x: f32, y: f32) -> MmdPt {
+    MmdPt { x, y }
+}
+
+@derive(Copy, Eq)
+pub struct MmdRect {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+@inline
+pub fn MmdRect.new(x: f32, y: f32, w: f32, h: f32) -> MmdRect {
+    MmdRect { x, y, w, h }
+}
+
+@inline
+pub fn MmdRect.right(r: MmdRect) -> f32 { r.x + r.w }
+@inline
+pub fn MmdRect.bottom(r: MmdRect) -> f32 { r.y + r.h }
+@inline
+pub fn MmdRect.cx(r: MmdRect) -> f32 { r.x + r.w * 0.5 }
+@inline
+pub fn MmdRect.cy(r: MmdRect) -> f32 { r.y + r.h * 0.5 }
+
+@inline
+pub fn MmdRect.overlaps(a: MmdRect, b: MmdRect, eps: f32) -> bool {
+    a.x + eps < b.x + b.w
+        && b.x + eps < a.x + a.w
+        && a.y + eps < b.y + b.h
+        && b.y + eps < a.y + a.h
+}
+
+@derive(Copy, Eq)
+pub enum MmdAlign {
+    Left
+    Center
+    Right
+}
+
+@derive(Copy, Eq)
+pub enum MmdStrokeKind {
+    Line
+    QuadBezier
+    Arc
+}
+
+/// Semantic theme color role for O(primitives) theme switching without re-layout.
+/// `.Custom` preserves explicit Mermaid `classDef` / `style` overrides untouched.
+@derive(Copy, Eq)
+pub enum MmdColorRole {
+    Custom
+    SubgraphFill
+    SubgraphFillNested
+    SubgraphBorder
+    SubgraphTitle
+    NodeFill
+    NodeCapFill
+    NodeBorder
+    NodeText
+    EdgeLine
+    EdgeThick
+    PillFill
+    PillBorder
+    PillText
+    NoteFill
+    NoteBorder
+    AccentFill
+    AccentBorder
+}
+
+/// Filled (and optionally bordered) rounded rectangle command.
+/// Layers: 0 = subgraph/frame background, 2 = node background, 3 = edge label pill.
+@derive(Copy)
+pub struct MmdRectFill {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub radius: f32
+    pub fill: ui.Color
+    pub border_w: f32 = 0.0
+    pub border_color: ui.Color = ui.Color.clear()
+    pub layer: u8
+    pub fill_role: MmdColorRole = .Custom
+    pub border_role: MmdColorRole = .Custom
+}
+
+/// Triangulated fill primitive with `ui.engine.TRI_SHARP_*` bits on interior diagonals.
+/// Layers: 1 = edge arrowheads, 2 = node polygons / cylinder ovals.
+@derive(Copy)
+pub struct MmdTri {
+    pub a: MmdPt
+    pub b: MmdPt
+    pub c: MmdPt
+    pub color: ui.Color
+    pub sharp_bits: u32 = 0u32
+    pub layer: u8
+    pub role: MmdColorRole = .Custom
+}
+
+/// Analytic vector stroke primitive.
+/// Layers: 0 = subgraph/frame strokes, 1 = edges, 2 = node outlines.
+@derive(Copy)
+pub struct MmdStroke {
+    pub kind: MmdStrokeKind
+    pub p0: MmdPt
+    pub ctrl: MmdPt = MmdPt {}
+    pub p1: MmdPt
+    pub color: ui.Color
+    pub width: f32 = 1.5
+    pub dash_period: f32 = 0.0
+    pub dash_duty: f32 = 0.5
+    pub round_cap: bool = true
+    pub layer: u8
+    pub role: MmdColorRole = .Custom
+}
+
+/// Positioned single-line text label rendered on top of all vector geometry.
+pub struct MmdLabel {
+    pub text: str
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub size_pt: f32 = 13.0
+    pub weight: u16 = 400u16
+    pub mono: bool = false
+    pub align: MmdAlign = .Center
+    pub color: ui.Color
+    pub is_edge_label: bool = false
+    pub role: MmdColorRole = .Custom
+}
+
+pub struct MmdNodeGeom {
+    pub key: str
+    pub shape: mermaid.NodeShape
+    pub rect: MmdRect
+    pub subgraph: Option<u64>
+}
+
+pub struct MmdSubGeom {
+    pub key: str
+    pub title: str
+    pub parent: Option<u64>
+    pub rect: MmdRect
+}
+
+/// Self-contained laid-out vector & text scene for a Mermaid diagram.
+pub struct MmdScene {
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub fills: Vec<MmdRectFill> = []
+    pub tris: Vec<MmdTri> = []
+    pub strokes: Vec<MmdStroke> = []
+    pub labels: Vec<MmdLabel> = []
+    pub nodes: Vec<MmdNodeGeom> = []
+    pub subgraphs: Vec<MmdSubGeom> = []
+}
+
+/// GitHub-inspired Mermaid palette harmonized with `bmd` Dark & Light themes.
+priv struct MmdTheme {
+    canvas_bg: ui.Color
+    sub_fill: ui.Color
+    sub_fill_nested: ui.Color
+    sub_border: ui.Color
+    sub_title: ui.Color
+    node_fill: ui.Color
+    node_cap_fill: ui.Color
+    node_border: ui.Color
+    node_text: ui.Color
+    edge_line: ui.Color
+    edge_thick: ui.Color
+    pill_fill: ui.Color
+    pill_border: ui.Color
+    pill_text: ui.Color
+    note_fill: ui.Color
+    note_border: ui.Color
+    accent_fill: ui.Color
+    accent_border: ui.Color
+}
+
+priv fn mmd_theme_for(dark: bool) -> MmdTheme {
+    if dark {
+        MmdTheme {
+            canvas_bg: ui.Color.srgb(22u8, 27u8, 34u8, 1.0)
+            sub_fill: ui.Color.srgb(35u8, 41u8, 50u8, 1.0)
+            sub_fill_nested: ui.Color.srgb(44u8, 51u8, 62u8, 1.0)
+            sub_border: ui.Color.srgb(88u8, 97u8, 109u8, 1.0)
+            sub_title: ui.Color.srgb(224u8, 231u8, 239u8, 1.0)
+            node_fill: ui.Color.srgb(26u8, 31u8, 39u8, 1.0)
+            node_cap_fill: ui.Color.srgb(33u8, 40u8, 50u8, 1.0)
+            node_border: ui.Color.srgb(118u8, 131u8, 146u8, 1.0)
+            node_text: ui.Color.srgb(235u8, 240u8, 245u8, 1.0)
+            edge_line: ui.Color.srgb(148u8, 158u8, 170u8, 1.0)
+            edge_thick: ui.Color.srgb(226u8, 233u8, 240u8, 1.0)
+            pill_fill: ui.Color.srgb(46u8, 53u8, 63u8, 1.0)
+            pill_border: ui.Color.srgb(82u8, 91u8, 103u8, 1.0)
+            pill_text: ui.Color.srgb(235u8, 240u8, 245u8, 1.0)
+            note_fill: ui.Color.srgb(46u8, 42u8, 27u8, 1.0)
+            note_border: ui.Color.srgb(163u8, 134u8, 64u8, 1.0)
+            accent_fill: ui.Color.srgb(31u8, 54u8, 86u8, 1.0)
+            accent_border: ui.Color.srgb(88u8, 166u8, 255u8, 1.0)
+        }
+    } else {
+        MmdTheme {
+            canvas_bg: ui.Color.srgb(246u8, 248u8, 250u8, 1.0)
+            sub_fill: ui.Color.srgb(234u8, 238u8, 243u8, 1.0)
+            sub_fill_nested: ui.Color.srgb(225u8, 231u8, 238u8, 1.0)
+            sub_border: ui.Color.srgb(164u8, 174u8, 186u8, 1.0)
+            sub_title: ui.Color.srgb(31u8, 35u8, 40u8, 1.0)
+            node_fill: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            node_cap_fill: ui.Color.srgb(243u8, 246u8, 250u8, 1.0)
+            node_border: ui.Color.srgb(122u8, 134u8, 148u8, 1.0)
+            node_text: ui.Color.srgb(31u8, 35u8, 40u8, 1.0)
+            edge_line: ui.Color.srgb(87u8, 96u8, 106u8, 1.0)
+            edge_thick: ui.Color.srgb(31u8, 35u8, 40u8, 1.0)
+            pill_fill: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            pill_border: ui.Color.srgb(198u8, 206u8, 214u8, 1.0)
+            pill_text: ui.Color.srgb(31u8, 35u8, 40u8, 1.0)
+            note_fill: ui.Color.srgb(255u8, 248u8, 219u8, 1.0)
+            note_border: ui.Color.srgb(212u8, 167u8, 44u8, 1.0)
+            accent_fill: ui.Color.srgb(221u8, 240u8, 255u8, 1.0)
+            accent_border: ui.Color.srgb(9u8, 105u8, 218u8, 1.0)
+        }
+    }
+}
+
+@inline
+priv fn mmd_resolve_role_color(th: MmdTheme, role: MmdColorRole, fallback: ui.Color) -> ui.Color {
+    match role {
+        .Custom => fallback
+        .SubgraphFill => th.sub_fill
+        .SubgraphFillNested => th.sub_fill_nested
+        .SubgraphBorder => th.sub_border
+        .SubgraphTitle => th.sub_title
+        .NodeFill => th.node_fill
+        .NodeCapFill => th.node_cap_fill
+        .NodeBorder => th.node_border
+        .NodeText => th.node_text
+        .EdgeLine => th.edge_line
+        .EdgeThick => th.edge_thick
+        .PillFill => th.pill_fill
+        .PillBorder => th.pill_border
+        .PillText => th.pill_text
+        .NoteFill => th.note_fill
+        .NoteBorder => th.note_border
+        .AccentFill => th.accent_fill
+        .AccentBorder => th.accent_border
+    }
+}
+
+/// Re-tint every theme-derived primitive in `scene` for `dark` mode in O(primitives)
+/// with zero re-parsing or re-layout. Explicit custom `classDef`/`style` colors are preserved.
+@overflow(wrap)
+pub fn recolor_mermaid_scene(mut scene: MmdScene, dark: bool) {
+    let th = mmd_theme_for(dark)
+    for i in 0u64..scene.fills.len() {
+        let fr = scene.fills[i].fill_role
+        if !(fr is .Custom) {
+            scene.fills[i].fill = mmd_resolve_role_color(th, fr, scene.fills[i].fill)
+        }
+        let br = scene.fills[i].border_role
+        if !(br is .Custom) {
+            scene.fills[i].border_color = mmd_resolve_role_color(th, br, scene.fills[i].border_color)
+        }
+    }
+    for i in 0u64..scene.tris.len() {
+        let role = scene.tris[i].role
+        if !(role is .Custom) {
+            scene.tris[i].color = mmd_resolve_role_color(th, role, scene.tris[i].color)
+        }
+    }
+    for i in 0u64..scene.strokes.len() {
+        let role = scene.strokes[i].role
+        if !(role is .Custom) {
+            scene.strokes[i].color = mmd_resolve_role_color(th, role, scene.strokes[i].color)
+        }
+    }
+    for i in 0u64..scene.labels.len() {
+        let role = scene.labels[i].role
+        if !(role is .Custom) {
+            scene.labels[i].color = mmd_resolve_role_color(th, role, scene.labels[i].color)
+        }
+    }
+}
+
+@inline
+priv fn mmd_rgba_to_ui(c: color.Rgba) -> ui.Color {
+    ui.Color { r: c.r, g: c.g, b: c.b, a: c.a }
+}
+
+@inline
+priv fn mmd_fast_dist(dx: f32, dy: f32) -> f32 {
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+// --- Proportional CoreText / HarfBuzz-calibrated text measurement & balanced wrapping ---
+
+// Direct 128-entry ASCII advance-ratio LUT (eliminates branch chain per character).
+priv const MMD_ASCII_ADV: [f32; 128] = [
+    // 0..31 (control)
+    0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60,
+    0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.60,
+    // 32..47: ' ' '!' '"' '#' '$' '%' '&' '\'' '(' ')' '*' '+' ',' '-' '.' '/'
+    0.30, 0.32, 0.60, 0.68, 0.60, 0.68, 0.68, 0.32, 0.42, 0.42, 0.60, 0.68, 0.32, 0.42, 0.32, 0.42,
+    // 48..63: '0'..'9' ':' ';' '<' '=' '>' '?'
+    0.62, 0.62, 0.62, 0.62, 0.62, 0.62, 0.62, 0.62, 0.62, 0.62, 0.32, 0.32, 0.60, 0.68, 0.60, 0.68,
+    // 64..79: '@' 'A'..'O' (I=73 -> 0.32, M=77 -> 0.92)
+    0.68, 0.72, 0.72, 0.72, 0.72, 0.72, 0.72, 0.72, 0.72, 0.32, 0.72, 0.72, 0.72, 0.92, 0.72, 0.72,
+    // 80..95: 'P'..'Z' (W=87 -> 0.92) '[' '\\' ']' '^' '_'
+    0.72, 0.72, 0.72, 0.72, 0.72, 0.72, 0.72, 0.92, 0.72, 0.72, 0.72, 0.42, 0.42, 0.42, 0.60, 0.60,
+    // 96..111: '`' 'a'..'o' (f=102->0.42, i=105->0.32, j=106->0.32, l=108->0.32, m=109->0.84)
+    0.60, 0.56, 0.56, 0.56, 0.56, 0.56, 0.42, 0.56, 0.56, 0.32, 0.32, 0.56, 0.32, 0.84, 0.56, 0.56,
+    // 112..127: 'p'..'z' (r=114->0.42, t=116->0.42, w=119->0.84) '{' '|' '}' '~' DEL
+    0.56, 0.56, 0.42, 0.56, 0.42, 0.56, 0.56, 0.84, 0.56, 0.56, 0.56, 0.60, 0.32, 0.60, 0.60, 0.60,
+]
+
+@inline
+priv fn mmd_weight_scale(size_pt: f32, weight: u16) -> f32 {
+    let w_mul: f32 = if weight >= 700u16 {
+        1.10
+    } else if weight >= 600u16 {
+        1.07
+    } else if weight >= 500u16 {
+        1.04
+    } else {
+        1.0
+    }
+    size_pt * w_mul * 1.06
+}
+
+@overflow(wrap)
+priv fn mmd_measure_bytes(bs: [u8], size_pt: f32, weight: u16) -> f32 {
+    let n = bs.len()
+    if n == 0u64 { return 0.0 }
+    let units: f32 = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b < 128u8 {
+            units = units + MMD_ASCII_ADV[b.to_u64()]
+            i = i + 1u64
+        } else {
+            let step = std.text.scalar_len(b)
+            units = units + 0.92
+            i = i + (if step > 0u64 && i + step <= n { step } else { 1u64 })
+        }
+    }
+    units * mmd_weight_scale(size_pt, weight)
+}
+
+/// Conservative single-line text width estimator calibrated for SF Pro / Inter / DejaVu Sans.
+/// Intentionally includes a small safety headroom (~6%) so host CoreText never clips or ellipsizes.
+@inline
+priv fn mmd_measure_line(text: str, size_pt: f32, weight: u16) -> f32 {
+    let bs: [u8] = text
+    mmd_measure_bytes(bs, size_pt, weight)
+}
+
+@inline
+priv fn mmd_line_height(size_pt: f32) -> f32 {
+    size_pt * 1.38
+}
+
+priv struct MmdMeasuredText {
+    lines: Vec<str>
+    w: f32
+    h: f32
+    line_h: f32
+}
+
+@inline
+@overflow(wrap)
+priv fn mmd_count_wrapped_lines(word_w: [f32], space_w: f32, limit_w: f32) -> u64 {
+    let lines: u64 = 0u64
+    let cur_w: f32 = 0.0
+    let has_cur = false
+    for i in 0u64..word_w.len() {
+        let w = word_w[i]
+        if !has_cur {
+            cur_w = w
+            has_cur = true
+            lines = 1u64
+        } else if cur_w + space_w + w <= limit_w + 0.1 {
+            cur_w = cur_w + space_w + w
+        } else {
+            cur_w = w
+            lines = lines + 1u64
+        }
+    }
+    lines
+}
+
+@overflow(wrap)
+priv fn mmd_emit_wrapped_para(
+    text: str,
+    tb: [u8],
+    lo: u64,
+    hi: u64,
+    size_pt: f32,
+    weight: u16,
+    wrap_w: f32,
+    mut out: Vec<str>,
+) -> f32 {
+    let pw = mmd_measure_bytes(tb[lo..hi], size_pt, weight)
+    if wrap_w <= 0.0 || pw <= wrap_w {
+        out.push(text[lo..hi].clone())
+        return pw
+    }
+    // Scan word byte ranges and measure each word ONCE.
+    let w_lo = Vec.with_capacity<u64>(8u64)
+    let w_hi = Vec.with_capacity<u64>(8u64)
+    let w_px = Vec.with_capacity<f32>(8u64)
+    let pos = lo
+    while pos < hi {
+        while pos < hi && ascii_is_ws(tb[pos]) { pos = pos + 1u64 }
+        if pos >= hi { break }
+        let ws = pos
+        while pos < hi && !ascii_is_ws(tb[pos]) { pos = pos + 1u64 }
+        w_lo.push(ws)
+        w_hi.push(pos)
+        w_px.push(mmd_measure_bytes(tb[ws..pos], size_pt, weight))
+    }
+    let nw = w_px.len()
+    if nw <= 1u64 {
+        out.push(text[lo..hi].clone())
+        return pw
+    }
+    let space_w = 0.30 * mmd_weight_scale(size_pt, weight)
+    let target_n = mmd_count_wrapped_lines(w_px.view_of(), space_w, wrap_w)
+    let chosen = wrap_w
+    if target_n > 1u64 {
+        // Zero-allocation binary search over pre-measured word widths.
+        let b_lo = wrap_w * 0.40
+        let b_hi = wrap_w
+        for _ in 0u64..8u64 {
+            let mid = (b_lo + b_hi) * 0.5
+            if mmd_count_wrapped_lines(w_px.view_of(), space_w, mid) <= target_n {
+                chosen = mid
+                b_hi = mid
+            } else {
+                b_lo = mid
+            }
+        }
+    }
+    // Materialize final wrapped lines once.
+    let best_w: f32 = 0.0
+    let line_buf = std.bytes.Bytes.with_capacity(64u64)
+    let cur_w: f32 = 0.0
+    let first_idx: u64 = 0u64
+    let cur_count: u64 = 0u64
+    for i in 0u64..nw {
+        let wp = w_px[i]
+        if cur_count == 0u64 {
+            first_idx = i
+            cur_w = wp
+            cur_count = 1u64
+        } else if cur_w + space_w + wp <= chosen + 0.1 {
+            cur_w = cur_w + space_w + wp
+            cur_count = cur_count + 1u64
+        } else {
+            if cur_w > best_w { best_w = cur_w }
+            if cur_count == 1u64 {
+                out.push(text[w_lo[first_idx]..w_hi[first_idx]].clone())
+            } else {
+                line_buf.clear()
+                for k in first_idx..i {
+                    if k > first_idx { line_buf.push_byte(' ') }
+                    line_buf.push_bytes(tb[w_lo[k]..w_hi[k]])
+                }
+                out.push(std.text.from_utf8_lossy(line_buf.view_of()))
+            }
+            first_idx = i
+            cur_w = wp
+            cur_count = 1u64
+        }
+    }
+    if cur_count > 0u64 {
+        if cur_w > best_w { best_w = cur_w }
+        if cur_count == 1u64 {
+            out.push(text[w_lo[first_idx]..w_hi[first_idx]].clone())
+        } else {
+            line_buf.clear()
+            for k in first_idx..nw {
+                if k > first_idx { line_buf.push_byte(' ') }
+                line_buf.push_bytes(tb[w_lo[k]..w_hi[k]])
+            }
+            out.push(std.text.from_utf8_lossy(line_buf.view_of()))
+        }
+    }
+    best_w
+}
+
+/// Measure and balance-wrap `text` into clean multi-line runs.
+@overflow(wrap)
+priv fn mmd_wrap_text(text: str, size_pt: f32, weight: u16, wrap_w: f32) -> MmdMeasuredText {
+    let line_h = mmd_line_height(size_pt)
+    let tb: [u8] = text
+    let n = tb.len()
+    if n == 0u64 {
+        return MmdMeasuredText { lines: Vec.new<str>(), w: 0.0, h: 0.0, line_h }
+    }
+    let first_nl = std.bytes.find_byte(tb, 0u64, n, '\n')
+    if first_nl == n {
+        // Fast path: single-paragraph label (no embedded newlines).
+        let (lo, hi) = ascii_trim_bounds(tb, 0u64, n)
+        if lo >= hi {
+            return MmdMeasuredText { lines: Vec.new<str>(), w: 0.0, h: 0.0, line_h }
+        }
+        let pw = mmd_measure_bytes(tb[lo..hi], size_pt, weight)
+        if wrap_w <= 0.0 || pw <= wrap_w {
+            let out = Vec.with_capacity<str>(1u64)
+            out.push(text[lo..hi].clone())
+            return MmdMeasuredText { lines: move out, w: pw, h: line_h, line_h }
+        }
+        let out = Vec.with_capacity<str>(3u64)
+        let fw = mmd_emit_wrapped_para(text, tb, lo, hi, size_pt, weight, wrap_w, mut out)
+        let total_h = out.len().to_f32() * line_h
+        return MmdMeasuredText { lines: move out, w: fw, h: total_h, line_h }
+    }
+
+    let out = Vec.with_capacity<str>(4u64)
+    let best_w: f32 = 0.0
+    let pos: u64 = 0u64
+    while pos <= n {
+        let nl = std.bytes.find_byte(tb, pos, n, '\n')
+        let (lo, hi) = ascii_trim_bounds(tb, pos, nl)
+        if lo < hi {
+            let fw = mmd_emit_wrapped_para(text, tb, lo, hi, size_pt, weight, wrap_w, mut out)
+            if fw > best_w { best_w = fw }
+        }
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    let total_h = out.len().to_f32() * line_h
+    MmdMeasuredText { lines: move out, w: best_w, h: total_h, line_h }
+}
+
+@inline
+priv fn mmd_wrap_width_for_shape(shape: mermaid.NodeShape, base_wrap: f32) -> f32 {
+    match shape {
+        .Diamond => std.f32.min(base_wrap, 96.0)
+        .Circle | .DoubleCircle => std.f32.min(base_wrap, 92.0)
+        .Stadium => std.f32.min(base_wrap, 132.0)
+        .Cylinder => std.f32.min(base_wrap, 148.0)
+        _ => base_wrap
+    }
+}
+
+@inline
+priv fn mmd_cylinder_ry(h: f32) -> f32 {
+    std.f32.min(9.0, h * 0.16)
+}
+
+/// Compute generous, visually balanced node dimensions for each Mermaid shape.
+priv fn mmd_node_size(shape: mermaid.NodeShape, tw: f32, th: f32) -> (f32, f32) {
+    let pad_x: f32 = 20.0
+    let pad_y: f32 = 12.0
+    let bw = std.f32.max(96.0, tw + pad_x * 2.0)
+    let bh = std.f32.max(42.0, th + pad_y * 2.0)
+    match shape {
+        .Rect | .Rounded => (bw, bh)
+        .Stadium => (std.f32.max(112.0, tw + pad_x * 2.0 + bh * 0.45), std.f32.max(44.0, bh))
+        .Subroutine => (bw + 24.0, bh)
+        .Cylinder => {
+            let ry: f32 = 9.0
+            let cw = std.f32.max(116.0, tw + 38.0)
+            let ch = std.f32.max(58.0, th + 20.0 + ry * 3.0)
+            (cw, ch)
+        }
+        .Circle => {
+            if tw <= 1.0 && th <= 1.0 {
+                (22.0, 22.0)
+            } else {
+                let d = std.f32.max(std.f32.max(bw, bh), mmd_fast_dist(tw + 20.0, th + 16.0))
+                (d, d)
+            }
+        }
+        .DoubleCircle => {
+            if tw <= 1.0 && th <= 1.0 {
+                (26.0, 26.0)
+            } else {
+                let d = std.f32.max(std.f32.max(bw, bh), mmd_fast_dist(tw + 20.0, th + 16.0)) + 14.0
+                (d, d)
+            }
+        }
+        .Diamond => {
+            let hw = tw * 0.5 + 10.0
+            let hh = th * 0.5 + 7.0
+            // Keep decision diamonds crisp and near-square (aspect ~0.82..0.92).
+            let k: f32 = 0.86
+            let a = std.f32.max(56.0, (hw + hh / k) / 0.88)
+            let b = std.f32.max(48.0, a * k)
+            (a * 2.0, b * 2.0)
+        }
+        .Hexagon => (bw + bh * 0.55, bh)
+        .Asymmetric => (bw + bh * 0.45, bh)
+        .Parallelogram | .ParallelogramAlt | .Trapezoid | .TrapezoidAlt => (bw + bh * 0.55, bh)
+    }
+}
+
+/// Vertical center for text labels inside a node (shifts Cylinder text cleanly below its top cap).
+@inline
+priv fn mmd_node_text_cy(shape: mermaid.NodeShape, r: MmdRect) -> f32 {
+    match shape {
+        .Cylinder => {
+            let ry = mmd_cylinder_ry(r.h)
+            let zone_top = r.y + ry * 2.0
+            let zone_bot = r.y + r.h - ry
+            (zone_top + zone_bot) * 0.5
+        }
+        _ => r.cy()
+    }
+}

@@ -1,0 +1,229 @@
+namespace bmd
+
+// ============================================================================
+// Math Layout Metrics, Entrypoints & Pre-Baked Glyph Buffer
+//   - Calibrated `math.tex.MathMetrics` adapter for big N-ary operators and
+//     SMP math alphabets (`\mathcal`, `\mathfrak`, `\mathsf`, `\mathtt`)
+//   - Pre-baked contiguous UTF-8 glyph table for zero-alloc GUI repaints
+// ============================================================================
+
+/// Contiguous UTF-8 buffer and per-item `(offset, len)` slices for every
+/// `.Glyph` in a `math.tex.MathBox`, allowing GUI paint loops to slice
+/// `prebaked.text[off..(off + len)]` in O(1) with zero per-glyph allocations.
+pub struct PrebakedMathGlyphs {
+    pub text: str
+    pub offsets: Vec<u32>
+    pub lens: Vec<u8>
+}
+
+/// Pre-encode every `.Glyph` codepoint in `mb` into one UTF-8 buffer and record
+/// `(offset, len)` at each item index (or `(0, 0)` for non-glyph items).
+@overflow(wrap)
+pub fn prebake_math_glyphs(mb: math.tex.MathBox) -> PrebakedMathGlyphs {
+    let n = mb.items.len()
+    let buf = std.bytes.Bytes.with_capacity(n * 3u64)
+    let offsets = Vec.new<u32>()
+    let lens = Vec.new<u8>()
+    for i in 0u64..n {
+        match mb.items[i] {
+            .Glyph { codepoint, .. } => {
+                if buf.len() <= 0xFFFF_FFF0u64 {
+                    let off = buf.len().to_u32()
+                    let glen = tex_push_utf8_len(mut buf, codepoint)
+                    offsets.push(off)
+                    lens.push(glen)
+                } else {
+                    offsets.push(0u32)
+                    lens.push(0u8)
+                }
+            }
+            _ => {
+                offsets.push(0u32)
+                lens.push(0u8)
+            }
+        }
+    }
+    PrebakedMathGlyphs {
+        text: buf.into_str_lossy()
+        offsets: move offsets
+        lens: move lens
+    }
+}
+
+/// Calibrated `math.tex.MathMetrics` adapter supplying accurate advances and vertical extents
+/// for big N-ary operators (`⨁`, `⨂`, `⨀`, `⋃`, `⋂`, `∬`, `∭`, `∮`) and SMP math alphabets
+/// (`\mathcal`, `\mathfrak`, `\mathsf`, `\mathtt`, `\boldsymbol`) that `FallbackMetrics` misses.
+@derive(Copy, Eq)
+pub struct BmdMathMetrics {}
+
+priv fn bmd_normalize_ext_math_cp(cp: u32) -> Option<(u32, bool)> {
+    // BMP Letterlike holes for `\mathcal` / `\mathfrak`
+    match cp {
+        0x212Cu32 => return .Some((0x42u32, true))  // ℬ
+        0x2130u32 => return .Some((0x45u32, true))  // ℰ
+        0x2131u32 => return .Some((0x46u32, true))  // ℱ
+        0x210Bu32 => return .Some((0x48u32, true))  // ℋ
+        0x2110u32 => return .Some((0x49u32, true))  // ℐ
+        0x2112u32 => return .Some((0x4Cu32, true))  // ℒ
+        0x2133u32 => return .Some((0x4Du32, true))  // ℳ
+        0x211Bu32 => return .Some((0x52u32, true))  // ℛ
+        0x212Fu32 => return .Some((0x65u32, true))  // ℯ
+        0x210Au32 => return .Some((0x67u32, true))  // ℊ
+        0x2134u32 => return .Some((0x6Fu32, true))  // ℴ
+        0x212Du32 => return .Some((0x43u32, false)) // ℭ
+        0x210Cu32 => return .Some((0x48u32, false)) // ℌ
+        0x2111u32 => return .Some((0x49u32, false)) // ℑ
+        0x211Cu32 => return .Some((0x52u32, false)) // ℜ
+        0x2128u32 => return .Some((0x5Au32, false)) // ℨ
+        _ => ()
+    }
+    // Bold Italic: U+1D468..1D49B
+    if cp >= 0x1D468u32 && cp <= 0x1D481u32 { return .Some((0x41u32 + (cp - 0x1D468u32), true)) }
+    if cp >= 0x1D482u32 && cp <= 0x1D49Bu32 { return .Some((0x61u32 + (cp - 0x1D482u32), true)) }
+    // Script (`\mathcal`): U+1D49C..1D4CF
+    if cp >= 0x1D49Cu32 && cp <= 0x1D4B5u32 { return .Some((0x41u32 + (cp - 0x1D49Cu32), true)) }
+    if cp >= 0x1D4B6u32 && cp <= 0x1D4CFu32 { return .Some((0x61u32 + (cp - 0x1D4B6u32), true)) }
+    // Fraktur (`\mathfrak`): U+1D504..1D537
+    if cp >= 0x1D504u32 && cp <= 0x1D51Du32 { return .Some((0x41u32 + (cp - 0x1D504u32), false)) }
+    if cp >= 0x1D51Eu32 && cp <= 0x1D537u32 { return .Some((0x61u32 + (cp - 0x1D51Eu32), false)) }
+    // Sans-Serif (`\mathsf`): U+1D5A0..1D5D3
+    if cp >= 0x1D5A0u32 && cp <= 0x1D5B9u32 { return .Some((0x41u32 + (cp - 0x1D5A0u32), false)) }
+    if cp >= 0x1D5BAu32 && cp <= 0x1D5D3u32 { return .Some((0x61u32 + (cp - 0x1D5BAu32), false)) }
+    // Monospace (`\mathtt`): U+1D670..1D6A3
+    if cp >= 0x1D670u32 && cp <= 0x1D689u32 { return .Some((0x41u32 + (cp - 0x1D670u32), false)) }
+    if cp >= 0x1D68Au32 && cp <= 0x1D6A3u32 { return .Some((0x61u32 + (cp - 0x1D68Au32), false)) }
+    // Sans / Mono digits: U+1D7E2..1D7FF
+    if cp >= 0x1D7E2u32 && cp <= 0x1D7EBu32 { return .Some((0x30u32 + (cp - 0x1D7E2u32), false)) }
+    if cp >= 0x1D7F6u32 && cp <= 0x1D7FFu32 { return .Some((0x30u32 + (cp - 0x1D7F6u32), false)) }
+    .None
+}
+
+pub fn bmd_math_glyph_metrics(codepoint: u32) -> math.tex.GlyphMetrics {
+    // Wide circular N-ary operators: ⨀ (2A00), ⨁ (2A01), ⨂ (2A02)
+    // Providing full ascent+descent prevents display-op over-scaling (~2.7x), and
+    // 0.98 em advance prevents adjacent circles & following operands from overlapping.
+    if codepoint == 0x2A00u32 || codepoint == 0x2A01u32 || codepoint == 0x2A02u32 {
+        return math.tex.GlyphMetrics {
+            glyph_id: 0u16
+            advance: 0.98
+            ascent: 0.82
+            descent: 0.26
+            italic_correction: 0.0
+            accent_attachment: 0.49
+            has_exact_extents: true
+        }
+    }
+    // Other N-ary operators: ⋀ ⋁ ⋂ ⋃ (22C0..22C3), ⨃ ⨄ ⨅ ⨆ (2A03..2A06)
+    if (codepoint >= 0x22C0u32 && codepoint <= 0x22C3u32) || (codepoint >= 0x2A03u32 && codepoint <= 0x2A06u32) {
+        return math.tex.GlyphMetrics {
+            glyph_id: 0u16
+            advance: 0.78
+            ascent: 0.78
+            descent: 0.26
+            italic_correction: 0.0
+            accent_attachment: 0.39
+            has_exact_extents: true
+        }
+    }
+    // Multi-integrals & contour integral: ∬ (222C), ∭ (222D), ∮ (222E)
+    if codepoint == 0x222Cu32 {
+        return math.tex.GlyphMetrics {
+            glyph_id: 0u16
+            advance: 0.96
+            ascent: 0.82
+            descent: 0.32
+            italic_correction: 0.16
+            accent_attachment: 0.48
+            has_exact_extents: true
+        }
+    }
+    if codepoint == 0x222Du32 {
+        return math.tex.GlyphMetrics {
+            glyph_id: 0u16
+            advance: 1.22
+            ascent: 0.82
+            descent: 0.32
+            italic_correction: 0.16
+            accent_attachment: 0.61
+            has_exact_extents: true
+        }
+    }
+    if codepoint == 0x222Eu32 {
+        return math.tex.GlyphMetrics {
+            glyph_id: 0u16
+            advance: 0.72
+            ascent: 0.82
+            descent: 0.32
+            italic_correction: 0.16
+            accent_attachment: 0.36
+            has_exact_extents: true
+        }
+    }
+    if bmd_normalize_ext_math_cp(codepoint) is .Some((base_cp, is_slanted)) {
+        let gm = math.tex.fallback_glyph_metrics(base_cp)
+        let extra_ic: f32 = if is_slanted && gm.italic_correction < 0.05 { 0.06 } else { gm.italic_correction }
+        let adv = if codepoint >= 0x1D670u32 && codepoint <= 0x1D6A3u32 { 0.62 } else if gm.advance < 0.62 && base_cp >= 0x41u32 && base_cp <= 0x5Au32 { 0.68 } else { gm.advance }
+        return math.tex.GlyphMetrics {
+            glyph_id: 0u16
+            advance: adv
+            ascent: gm.ascent
+            descent: gm.descent
+            italic_correction: extra_ic
+            accent_attachment: adv * 0.5
+            has_exact_extents: true
+        }
+    }
+    math.tex.fallback_glyph_metrics(codepoint)
+}
+
+impl math.tex.MathMetrics for BmdMathMetrics {
+    fn constants(_m: BmdMathMetrics) -> math.tex.MathConstants { math.tex.MathConstants.default() }
+    fn glyph_metrics(_m: BmdMathMetrics, codepoint: u32) -> math.tex.GlyphMetrics { bmd_math_glyph_metrics(codepoint) }
+    fn glyph_metrics_by_id(_m: BmdMathMetrics, _glyph_id: u16, fallback_cp: u32) -> math.tex.GlyphMetrics { bmd_math_glyph_metrics(fallback_cp) }
+    fn text_metrics(_m: BmdMathMetrics, text: str) -> math.tex.TextMetrics {
+        math.tex.MathMetrics.text_metrics(math.tex.FallbackMetrics.new(), text)
+    }
+    fn min_connector_overlap(_m: BmdMathMetrics) -> f32 { 0.08 }
+    fn vert_variant_count(_m: BmdMathMetrics, _glyph_id: u16) -> u64 { 0u64 }
+    fn vert_variant(_m: BmdMathMetrics, _glyph_id: u16, _index: u64) -> Option<math.tex.GlyphVariantRecord> { .None }
+    fn vert_assembly_info(_m: BmdMathMetrics, _glyph_id: u16) -> Option<math.tex.AssemblyInfo> { .None }
+    fn vert_assembly_part(_m: BmdMathMetrics, _glyph_id: u16, _index: u64) -> Option<math.tex.GlyphPartRecord> { .None }
+}
+
+priv fn layout_math_with_opts(source: str, opts: math.tex.LayoutOptions) -> MathAsset {
+    let metrics = BmdMathMetrics {}
+    match normalize_latex(source) {
+        .Some(norm) => {
+            try {
+                let boxed = math.tex.typeset_with(norm, opts, metrics)?
+                .Ready { boxed: move boxed }
+            } catch {
+                err => {
+                    let (title, message, preview) = format_latex_error(source, norm, err)
+                    .Failed { title: move title, message: move message, preview: move preview }
+                }
+            }
+        }
+        .None => {
+            try {
+                let boxed = math.tex.typeset_with(source, opts, metrics)?
+                .Ready { boxed: move boxed }
+            } catch {
+                err => {
+                    let (title, message, preview) = format_latex_error(source, source, err)
+                    .Failed { title: move title, message: move message, preview: move preview }
+                }
+            }
+        }
+    }
+}
+
+/// Lay out a LaTeX display math expression into a `math.tex.MathBox` using calibrated `BmdMathMetrics`.
+pub fn layout_math_block(source: str, font_size: f32) -> MathAsset {
+    layout_math_with_opts(source, math.tex.LayoutOptions.display(font_size))
+}
+
+/// Lay out an inline LaTeX math expression into a compact `math.tex.MathBox` (TextStyle).
+pub fn layout_math_inline(source: str, font_size: f32) -> MathAsset {
+    layout_math_with_opts(source, math.tex.LayoutOptions.inline(font_size))
+}

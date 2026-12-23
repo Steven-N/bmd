@@ -1,0 +1,549 @@
+namespace bmd
+
+priv fn bench_repeat_doc(src: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity((src.len() + 2u64) * count)
+    for i in 0u64..count {
+        if i > 0u64 {
+            out.push_str("\n\n")
+        }
+        out.push_str(src)
+    }
+    out.into_str_lossy()
+}
+
+priv fn bench_stress_mermaid_sources(src: str) -> Vec<str> {
+    let doc = parse_document(src)
+    let out = Vec.new<str>()
+    for blk in doc.blocks {
+        if blk is .Mermaid { source, .. } {
+            out.push(source.clone())
+        }
+    }
+    out
+}
+
+priv fn bench_stress_math_sources(src: str) -> Vec<str> {
+    let doc = parse_document(src)
+    let out = Vec.new<str>()
+    for blk in doc.blocks {
+        if blk is .Math { source, .. } {
+            out.push(source.clone())
+        }
+    }
+    out
+}
+
+pub fn bench_parse_document_stress(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_load_stress()
+    let acc: u64 = 0u64
+    while b.step() {
+        let doc = parse_document(src)
+        acc = acc.wrapping_add(doc.blocks.len())
+        acc = acc.wrapping_add(doc.headings.len())
+    }
+    acc
+}
+
+pub fn bench_parse_document_mega(mut b: std.perf.Bencher) -> u64 {
+    let mega = bench_repeat_doc(bench_load_stress(), 30u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let doc = parse_document(mega)
+        acc = acc.wrapping_add(doc.blocks.len())
+    }
+    acc
+}
+
+pub fn bench_mermaid_layout_stress(mut b: std.perf.Bencher) -> u64 {
+    let sources = bench_stress_mermaid_sources(bench_load_stress())
+    let acc: u64 = 0u64
+    while b.step() {
+        for i in 0u64..sources.len() {
+            if layout_mermaid_block(sources[i], true, 780.0) is .Ready { scene } {
+                acc = acc.wrapping_add(scene.strokes.len())
+                acc = acc.wrapping_add(scene.labels.len())
+            }
+        }
+    }
+    acc
+}
+
+pub fn bench_mermaid_layout_seq_state(mut b: std.perf.Bencher) -> u64 {
+    let seq_src = "sequenceDiagram\n    participant C as Client\n    participant A as API Gateway\n    participant D as Database\n    C->>+A: POST /orders\n    A->>A: Validate JWT\n    alt Cache Hit\n        A-->>C: 200 Cached\n    else Cache Miss\n        A->>+D: INSERT order\n        Note over A,D: Serializable tx\n        D-->>-A: Order ID\n        A-->>-C: 201 Created\n    end\n"
+    let state_src = "stateDiagram-v2\n    [*] --> Idle\n    Idle --> Running : start\n    state Running {\n        Fetching --> Processing : data ready\n        Processing --> Done : commit\n    }\n    Running --> Failed : error\n    Failed --> Idle : retry\n    Running --> [*]\n"
+    let acc: u64 = 0u64
+    while b.step() {
+        if layout_mermaid_block(seq_src, true, 780.0) is .Ready { scene } {
+            acc = acc.wrapping_add(scene.labels.len())
+        }
+        if layout_mermaid_block(state_src, true, 780.0) is .Ready { scene } {
+            acc = acc.wrapping_add(scene.labels.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_mmd_scene_to_svg_stress(mut b: std.perf.Bencher) -> u64 {
+    let sources = bench_stress_mermaid_sources(bench_load_stress())
+    let scenes = Vec.new<MmdScene>()
+    for i in 0u64..sources.len() {
+        if layout_mermaid_block(sources[i], true, 780.0) is .Ready { scene } {
+            scenes.push(move scene)
+        }
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        for i in 0u64..scenes.len() {
+            let s = mmd_scene_to_svg(scenes[i], true)
+            acc = acc.wrapping_add(s.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_mermaid_to_svg_stress(mut b: std.perf.Bencher) -> u64 {
+    let sources = bench_stress_mermaid_sources(bench_load_stress())
+    let acc: u64 = 0u64
+    while b.step() {
+        for i in 0u64..sources.len() {
+            if mermaid_to_svg(sources[i], true) is .Ok(s) {
+                acc = acc.wrapping_add(s.len())
+            }
+        }
+    }
+    acc
+}
+
+pub fn bench_math_layout_stress(mut b: std.perf.Bencher) -> u64 {
+    let sources = bench_stress_math_sources(bench_load_stress())
+    let acc: u64 = 0u64
+    while b.step() {
+        for i in 0u64..sources.len() {
+            if layout_math_block(sources[i], 20.0) is .Ready { boxed } {
+                acc = acc.wrapping_add(boxed.items.len())
+            }
+        }
+    }
+    acc
+}
+
+pub fn bench_render_terminal_stress(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_load_stress()
+    let acc: u64 = 0u64
+    while b.step() {
+        let out = render_terminal(src, 88u64)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_render_terminal_mega(mut b: std.perf.Bencher) -> u64 {
+    let mega = bench_repeat_doc(bench_load_stress(), 30u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let out = render_terminal(mega, 88u64)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_render_html_stress(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_load_stress()
+    let acc: u64 = 0u64
+    while b.step() {
+        let out = render_html_standalone("stress.md", src, true)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_render_html_mega(mut b: std.perf.Bencher) -> u64 {
+    let mega = bench_repeat_doc(bench_load_stress(), 30u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let out = render_html_standalone("mega.md", mega, true)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_viewer_from_source_stress(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_load_stress()
+    let acc: u64 = 0u64
+    while b.step() {
+        let state = ViewerState.from_source(
+            "stress.md",
+            "examples/stress.md",
+            src.clone(),
+            ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+            .None,
+            Vec.new<DocFile>(),
+        )
+        acc = acc.wrapping_add(state.doc.blocks.len())
+        acc = acc.wrapping_add(state.mermaid_assets.len())
+        acc = acc.wrapping_add(state.math_assets.len())
+    }
+    acc
+}
+
+priv fn bench_noop_on(mut _s: ViewerState, move _msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> {
+    cmds
+}
+
+pub fn bench_filter_file_indices(mut b: std.perf.Bencher) -> u64 {
+    let files = Vec.with_capacity<DocFile>(500u64)
+    for i in 0u64..500u64 {
+        let dir = if (i % 4u64) == 0u64 {
+            "docs/architecture"
+        } else if (i % 4u64) == 1u64 {
+            "examples/guides"
+        } else if (i % 4u64) == 2u64 {
+            "notes/benchmarks"
+        } else {
+            "specs/rfcs"
+        }
+        let name = "document_${i}.md"
+        let rel = "${dir}/${name}"
+        let path = "/repo/${rel}"
+        files.push(DocFile { path: move path, rel: move rel, name: move name })
+    }
+    let acc: u64 = 0u64
+    let step_i: u64 = 0u64
+    while b.step() {
+        let q = if (step_i & 1u64) == 0u64 { "arch" } else { "bench doc" }
+        step_i = step_i + 1u64
+        let matched = filter_file_indices(files.view_of(), q)
+        acc = acc.wrapping_add(matched.len())
+        if !matched.is_empty() {
+            acc = acc.wrapping_add(matched[0u64])
+        }
+    }
+    acc
+}
+
+pub fn bench_gui_first_draw_stress(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_load_stress()
+    let state = ViewerState.from_source(
+        "stress.md",
+        "",
+        move src,
+        ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+        .None,
+        Vec.new<DocFile>(),
+    )
+    let acc: u64 = 0u64
+    while b.step() {
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let sc = ui.Scene.open<GuiMsg>(512u64, 1200.0, 820.0)
+        sc.prefer(.Instant)
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+        acc = acc.wrapping_add(sc.node_count())
+    }
+    acc
+}
+
+pub fn bench_gui_rebuild_stress(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_load_stress()
+    let state = ViewerState.from_source(
+        "stress.md",
+        "",
+        move src,
+        ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+        .None,
+        Vec.new<DocFile>(),
+    )
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let sc = ui.Scene.open<GuiMsg>(1024u64, 1200.0, 820.0)
+    sc.prefer(.Instant)
+    let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+    let acc: u64 = 0u64
+    while b.step() {
+        state.doc_rev = state.doc_rev + 1u64
+        sc.invalidate()
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+        acc = acc.wrapping_add(sc.node_count())
+    }
+    acc
+}
+
+pub fn bench_gui_theme_toggle_stress(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_load_stress()
+    let state = ViewerState.from_source(
+        "stress.md",
+        "",
+        move src,
+        ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+        .None,
+        Vec.new<DocFile>(),
+    )
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let sc = ui.Scene.open<GuiMsg>(1024u64, 1200.0, 820.0)
+    sc.prefer(.Instant)
+    let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let acc: u64 = 0u64
+    provide { std.sys.MemFs } {
+        while b.step() {
+            handle_gui_msg(mut state, .ToggleTheme, mut cmds)
+            sc.invalidate()
+            let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+            acc = acc.wrapping_add(sc.node_count())
+            if state.dark { acc = acc.wrapping_add(1u64) }
+        }
+    }
+    acc
+}
+
+pub fn bench_gui_sidebar_toggle_stress(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_load_stress()
+    let state = ViewerState.from_source(
+        "stress.md",
+        "",
+        move src,
+        ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+        .None,
+        Vec.new<DocFile>(),
+    )
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let sc = ui.Scene.open<GuiMsg>(1024u64, 1200.0, 820.0)
+    sc.prefer(.Instant)
+    let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let acc: u64 = 0u64
+    provide { std.sys.MemFs } {
+        while b.step() {
+            handle_gui_msg(mut state, .ToggleSidebar, mut cmds)
+            sc.invalidate()
+            let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+            acc = acc.wrapping_add(sc.node_count())
+            if state.show_sidebar { acc = acc.wrapping_add(1u64) }
+        }
+    }
+    acc
+}
+
+pub fn bench_gui_outline_jump_stress(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_load_stress()
+    let state = ViewerState.from_source(
+        "stress.md",
+        "",
+        move src,
+        ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+        .None,
+        Vec.new<DocFile>(),
+    )
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let sc = ui.Scene.open<GuiMsg>(1024u64, 1200.0, 820.0)
+    sc.prefer(.Instant)
+    let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+    let nh = state.doc.headings.len()
+    let first_bi = if nh > 0u64 { state.doc.headings[0u64].block_index } else { 0u64 }
+    let last_bi = if nh > 0u64 { state.doc.headings[nh - 1u64].block_index } else { 0u64 }
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let acc: u64 = 0u64
+    let step_i: u64 = 0u64
+    provide { std.sys.MemFs } {
+        while b.step() {
+            let target = if (step_i & 1u64) == 0u64 { last_bi } else { first_bi }
+            step_i = step_i + 1u64
+            handle_gui_msg(mut state, .ScrollToBlock { block_index: target }, mut cmds)
+            if apply_pending_scroll(mut state, mut sc) {
+                acc = acc.wrapping_add(1u64)
+            }
+            sc.invalidate()
+            let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+            acc = acc.wrapping_add(sc.node_count())
+        }
+    }
+    acc
+}
+
+pub fn bench_gui_resize_stress(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_load_stress()
+    let state = ViewerState.from_source(
+        "stress.md",
+        "",
+        move src,
+        ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+        .None,
+        Vec.new<DocFile>(),
+    )
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let sc = ui.Scene.open<GuiMsg>(1024u64, 1120.0, 820.0)
+    sc.prefer(.Instant)
+    let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+    let acc: u64 = 0u64
+    let step_i: u64 = 0u64
+    while b.step() {
+        let next_w: f32 = if (step_i & 1u64) == 0u64 { 740.0 } else { 1120.0 }
+        step_i = step_i + 1u64
+        sc.input_with(mut state, ui.Input.Resize { width: next_w, height: 820.0 }, draw_viewer, bench_noop_on)
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+        acc = acc.wrapping_add(sc.node_count())
+    }
+    acc
+}
+
+pub fn bench_gui_toggle_task_stress(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_load_stress()
+    let state = ViewerState.from_source(
+        "stress.md",
+        "",
+        move src,
+        ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+        .None,
+        Vec.new<DocFile>(),
+    )
+    let task_bi = for bi in 0u64..state.doc.blocks.len() {
+        if state.doc.blocks[bi] is .ListItem { task, .. } {
+            if task == md.TaskState.Checked || task == md.TaskState.Unchecked {
+                break bi
+            }
+        }
+    } else {
+        0u64
+    }
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let sc = ui.Scene.open<GuiMsg>(1024u64, 1200.0, 820.0)
+    sc.prefer(.Instant)
+    let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let acc: u64 = 0u64
+    provide { std.sys.MemFs } {
+        // Scroll directly to the task block so toggling exercises a realized visible chunk.
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: task_bi }, mut cmds)
+        let _ = apply_pending_scroll(mut state, mut sc)
+        sc.invalidate()
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+        while b.step() {
+            handle_gui_msg(mut state, .ToggleTask { block_index: task_bi }, mut cmds)
+            sc.invalidate()
+            let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+            acc = acc.wrapping_add(sc.node_count())
+            acc = acc.wrapping_add(state.doc_rev)
+        }
+    }
+    acc
+}
+
+pub fn bench_gui_copy_click_stress(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_load_stress()
+    let state = ViewerState.from_source(
+        "stress.md",
+        "",
+        move src,
+        ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+        .None,
+        Vec.new<DocFile>(),
+    )
+    let (code_bi, code_idx) = for bi in 0u64..state.doc.blocks.len() {
+        if state.doc.blocks[bi] is .Code { index, .. } {
+            break (bi, index)
+        }
+    } else {
+        (0u64, 0u64)
+    }
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let sc = ui.Scene.open<GuiMsg>(1024u64, 1200.0, 820.0)
+    sc.prefer(.Instant)
+    let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let target = CopyTarget.Code { top_block: code_bi, code_index: code_idx }
+    let acc: u64 = 0u64
+    provide { std.sys.MemFs } {
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: code_bi }, mut cmds)
+        let _ = apply_pending_scroll(mut state, mut sc)
+        sc.invalidate()
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+        while b.step() {
+            handle_gui_msg(mut state, .CopyBlock { target }, mut cmds)
+            sc.invalidate()
+            let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+            acc = acc.wrapping_add(sc.node_count())
+            handle_gui_msg(mut state, .ClearCopied, mut cmds)
+            sc.invalidate()
+            let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+            acc = acc.wrapping_add(sc.node_count())
+        }
+    }
+    acc
+}
+
+pub fn bench_gui_first_draw_large(mut b: std.perf.Bencher) -> u64 {
+    let large = bench_repeat_doc(bench_load_stress(), 5u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let state = ViewerState.from_source(
+            "stress-large.md",
+            "",
+            large.clone(),
+            ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+            .None,
+            Vec.new<DocFile>(),
+        )
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let sc = ui.Scene.open<GuiMsg>(1024u64, 1200.0, 820.0)
+        sc.prefer(.Instant)
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+        acc = acc.wrapping_add(sc.node_count())
+        acc = acc.wrapping_add(state.doc.blocks.len())
+    }
+    acc
+}
+
+pub fn bench_gui_scroll_redraw_stress(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_load_stress()
+    let state = ViewerState.from_source(
+        "stress.md",
+        "examples/stress.md",
+        move src,
+        ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+        .None,
+        Vec.new<DocFile>(),
+    )
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let sc = ui.Scene.open<GuiMsg>(512u64, 1200.0, 820.0)
+    sc.prefer(.Instant)
+    let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+    let scroll_id = ui.key("root").child("workspace").child("doc_scroll")
+    let acc: u64 = 0u64
+    let step_i: u64 = 0u64
+    while b.step() {
+        let delta: f32 = if (step_i & 1u64) == 0u64 { 240.0 } else { -180.0 }
+        step_i = step_i + 1u64
+        let _ = sc.eph.scroll_by(scroll_id, delta, 12000.0, sc.now_ns)
+        sc.scroll_moved = true
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+        if sync_active_heading_from_scroll(mut state, mut sc) {
+            acc = acc.wrapping_add(1u64)
+        }
+        acc = acc.wrapping_add(state.doc.headings.len())
+    }
+    acc
+}
+
+pub fn bench_scroll_spy_stress(mut b: std.perf.Bencher) -> u64 {
+    let src = bench_load_stress()
+    let state = ViewerState.from_source(
+        "stress.md",
+        "examples/stress.md",
+        move src,
+        ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+        .None,
+        Vec.new<DocFile>(),
+    )
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let sc = ui.Scene.open<GuiMsg>(512u64, 1200.0, 820.0)
+    sc.prefer(.Instant)
+    let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+    let acc: u64 = 0u64
+    while b.step() {
+        // Force scroll spy to evaluate all headings by invalidating cached scroll_y.
+        state.last_scroll_y = -1.0
+        if sync_active_heading_from_scroll(mut state, mut sc) {
+            acc = acc.wrapping_add(1u64)
+        }
+        acc = acc.wrapping_add(1u64)
+    }
+    acc
+}

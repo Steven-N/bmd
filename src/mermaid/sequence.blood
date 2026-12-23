@@ -1,0 +1,623 @@
+namespace bmd
+
+// ============================================================================
+// Native Mermaid Sequence Diagram (`sequenceDiagram`) Parser & Renderer
+// ============================================================================
+
+priv struct SeqParticipant {
+    id: str
+    label: str
+    is_actor: bool
+}
+
+priv enum SeqEvent {
+    Msg {
+        from: u64
+        to: u64
+        label: str
+        dotted: bool
+        head: mermaid.ArrowHead
+        act_delta: i8
+    }
+    Note {
+        p_left: u64
+        p_right: u64
+        side: u8 // 0 = left, 1 = right, 2 = over
+        text: str
+    }
+    BlockStart { kind: str, label: str }
+    BlockDivider { kind: str, label: str }
+    BlockEnd
+    Activate { who: u64, on: bool }
+}
+
+priv struct SeqDiagram {
+    parts: Vec<SeqParticipant>
+    events: Vec<SeqEvent>
+}
+
+priv fn seq_ensure_participant(
+    mut parts: Vec<SeqParticipant>,
+    mut map: Map<str, u64>,
+    raw_id: str,
+    is_actor: bool,
+    lbl: str,
+) -> u64 {
+    let id = raw_id.trim()
+    if map.get_cloned_str(id) is .Some(idx) {
+        if !lbl.is_empty() { parts[idx].label = lbl.clone() }
+        if is_actor { parts[idx].is_actor = true }
+        return idx
+    }
+    let idx = parts.len()
+    map.insert(id.clone(), idx)
+    parts.push(SeqParticipant {
+        id: id.clone()
+        label: if lbl.is_empty() { id.clone() } else { lbl.clone() }
+        is_actor
+    })
+    idx
+}
+
+priv fn seq_find_arrow(line: str) -> Option<(u64, u64, bool, mermaid.ArrowHead)> {
+    // Ordered longest-first so `-->>` matches before `-->` or `->>`.
+    let ops: [(str, bool, mermaid.ArrowHead); 8] = [
+        ("-->>", true, .Normal),
+        ("->>", false, .Normal),
+        ("-->", true, .Normal),
+        ("->", false, .Normal),
+        ("--x", true, .Cross),
+        ("-x", false, .Cross),
+        ("--)", true, .Normal),
+        ("-)", false, .Normal),
+    ]
+    let best_pos = std.u64.MAX
+    let best_idx: u64 = 0u64
+    let found = false
+    for i in 0u64..8u64 {
+        if mmd_find_str(line, ops[i].0) is .Some(p) {
+            if p < best_pos || (p == best_pos && ops[i].0.len() > ops[best_idx].0.len()) {
+                best_pos = p
+                best_idx = i
+                found = true
+            }
+        }
+    }
+    if found {
+        .Some((best_pos, ops[best_idx].0.len(), ops[best_idx].1, ops[best_idx].2))
+    } else {
+        .None
+    }
+}
+
+@overflow(wrap)
+priv fn parse_sequence_diagram(src: str) -> Result<SeqDiagram, str> {
+    let parts = Vec.new<SeqParticipant>()
+    let pmap = Map.new<str, u64>()
+    let events = Vec.new<SeqEvent>()
+    let sb: [u8] = src
+    let sn = sb.len()
+    let saw_header = false
+    let pos: u64 = 0u64
+
+    while pos < sn {
+        let nl = std.bytes.find_byte(sb, pos, sn, '\n')
+        let (lo, hi) = ascii_trim_bounds(sb, pos, nl)
+        pos = if nl < sn { nl + 1u64 } else { sn }
+        if lo >= hi { continue }
+        let raw: view str = src[lo..hi]
+        if raw.starts_with("%%") { continue }
+        if !saw_header {
+            saw_header = true
+            continue
+        }
+        if raw.starts_with("participant ") || raw.starts_with("actor ") {
+            let is_act = raw.starts_with("actor ")
+            let rest = raw[(if is_act { 6u64 } else { 12u64 })..raw.len()].trim()
+            if mmd_find_str(rest, " as ") is .Some(ap) {
+                let id = rest[0u64..ap].trim()
+                let lbl = rest[(ap + 4u64)..rest.len()].trim()
+                let _ = seq_ensure_participant(mut parts, mut pmap, id, is_act, lbl)
+            } else {
+                let _ = seq_ensure_participant(mut parts, mut pmap, rest, is_act, rest)
+            }
+            continue
+        }
+        if raw.starts_with("activate ") {
+            let who = seq_ensure_participant(mut parts, mut pmap, raw[9u64..raw.len()].trim(), false, "")
+            events.push(.Activate { who, on: true })
+            continue
+        }
+        if raw.starts_with("deactivate ") {
+            let who = seq_ensure_participant(mut parts, mut pmap, raw[11u64..raw.len()].trim(), false, "")
+            events.push(.Activate { who, on: false })
+            continue
+        }
+        if raw == "end" {
+            events.push(.BlockEnd)
+            continue
+        }
+        if raw.starts_with("alt ") || raw.starts_with("opt ") || raw.starts_with("loop ") || raw.starts_with("par ") || raw.starts_with("critical ") {
+            let sp = mmd_find_str(raw, " ") ?? raw.len()
+            let kind = raw[0u64..sp].clone()
+            let lbl = if sp < raw.len() { raw[(sp + 1u64)..raw.len()].trim().clone() } else { "" }
+            events.push(.BlockStart { kind: move kind, label: move lbl })
+            continue
+        }
+        if raw == "else" || raw.starts_with("else ") || raw == "and" || raw.starts_with("and ") {
+            let sp = mmd_find_str(raw, " ") ?? raw.len()
+            let kind = raw[0u64..sp].clone()
+            let lbl = if sp < raw.len() { raw[(sp + 1u64)..raw.len()].trim().clone() } else { "" }
+            events.push(.BlockDivider { kind: move kind, label: move lbl })
+            continue
+        }
+        if raw.starts_with("Note ") || raw.starts_with("note ") {
+            let rest = raw[5u64..raw.len()].trim()
+            if mmd_find_str(rest, ":") is .Some(cp) {
+                let spec = rest[0u64..cp].trim()
+                let txt = rest[(cp + 1u64)..rest.len()].trim().clone()
+                if spec.starts_with("left of ") {
+                    let p = seq_ensure_participant(mut parts, mut pmap, spec[8u64..spec.len()].trim(), false, "")
+                    events.push(.Note { p_left: p, p_right: p, side: 0u8, text: move txt })
+                } else if spec.starts_with("right of ") {
+                    let p = seq_ensure_participant(mut parts, mut pmap, spec[9u64..spec.len()].trim(), false, "")
+                    events.push(.Note { p_left: p, p_right: p, side: 1u8, text: move txt })
+                } else if spec.starts_with("over ") {
+                    let who_s = spec[5u64..spec.len()].trim()
+                    if mmd_find_str(who_s, ",") is .Some(cm) {
+                        let p1 = seq_ensure_participant(mut parts, mut pmap, who_s[0u64..cm].trim(), false, "")
+                        let p2 = seq_ensure_participant(mut parts, mut pmap, who_s[(cm + 1u64)..who_s.len()].trim(), false, "")
+                        let p_lo = if p1 < p2 { p1 } else { p2 }
+                        let p_hi = if p1 > p2 { p1 } else { p2 }
+                        events.push(.Note { p_left: p_lo, p_right: p_hi, side: 2u8, text: move txt })
+                    } else {
+                        let p = seq_ensure_participant(mut parts, mut pmap, who_s, false, "")
+                        events.push(.Note { p_left: p, p_right: p, side: 2u8, text: move txt })
+                    }
+                }
+            }
+            continue
+        }
+        if seq_find_arrow(raw) is .Some((ap, alen, dotted, head)) {
+            let lhs = raw[0u64..ap].trim()
+            let after = raw[(ap + alen)..raw.len()].trim()
+            let act_delta: i8 = 0i8
+            if after.starts_with("+") {
+                act_delta = 1i8
+                after = after[1u64..after.len()].trim()
+            } else if after.starts_with("-") {
+                act_delta = -1i8
+                after = after[1u64..after.len()].trim()
+            }
+            let rhs = after.clone()
+            let msg_lbl: str = ""
+            if mmd_find_str(after, ":") is .Some(cp) {
+                rhs = after[0u64..cp].trim().clone()
+                msg_lbl = after[(cp + 1u64)..after.len()].trim().clone()
+            }
+            if !lhs.is_empty() && !rhs.is_empty() {
+                let u = seq_ensure_participant(mut parts, mut pmap, lhs, false, "")
+                let v = seq_ensure_participant(mut parts, mut pmap, rhs, false, "")
+                events.push(.Msg { from: u, to: v, label: move msg_lbl, dotted, head, act_delta })
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        return .Err("sequence diagram contains no participants")
+    }
+    .Ok(SeqDiagram { parts: move parts, events: move events })
+}
+
+@overflow(wrap)
+priv fn render_sequence_diagram(diag: SeqDiagram, dark: bool) -> MmdScene {
+    let th = mmd_theme_for(dark)
+    let parts = diag.parts.view_of()
+    let events = diag.events.view_of()
+    let n_p = parts.len()
+    let font_pt: f32 = 13.0
+    let msg_pt: f32 = 12.0
+    let pad: f32 = 28.0
+    let box_h: f32 = 40.0
+    let p_w = Vec.with_capacity<f32>(n_p)
+    for i in 0u64..n_p {
+        let tw = mmd_measure_line(parts[i].label, font_pt, 600u16)
+        p_w.push(std.f32.max(108.0, tw + 32.0))
+    }
+
+    // Compute horizontal participant column centers with generous spacing for message labels.
+    let col_gap = Vec.filled<f32>(n_p, 48.0f32)
+    for ei in 0u64..events.len() {
+        if events[ei] is .Msg { from, to, label, .. } {
+            if from != to && !label.is_empty() {
+                let lo = if from < to { from } else { to }
+                let hi = if from > to { from } else { to }
+                let lw = mmd_measure_line(label, msg_pt, 500u16) + 34.0
+                let span = (hi - lo).to_f32()
+                let per_gap = (lw - (p_w[lo] + p_w[hi]) * 0.5) / span
+                if per_gap > 48.0 {
+                    for k in lo..hi {
+                        if per_gap > col_gap[k] { col_gap[k] = per_gap }
+                    }
+                }
+            }
+        }
+    }
+
+    let p_cx = Vec.with_capacity<f32>(n_p)
+    let cur_x = pad
+    for i in 0u64..n_p {
+        let cx = cur_x + p_w[i] * 0.5
+        p_cx.push(cx)
+        cur_x = cur_x + p_w[i] + col_gap[i]
+    }
+
+    let fills = Vec.with_capacity<MmdRectFill>(n_p * 2u64 + events.len() + 4u64)
+    let tris = Vec.with_capacity<MmdTri>(events.len() + 4u64)
+    let strokes = Vec.with_capacity<MmdStroke>(n_p + events.len() * 2u64 + 4u64)
+    let labels = Vec.with_capacity<MmdLabel>(n_p * 2u64 + events.len() + 4u64)
+
+    let cur_y = pad + box_h + 24.0
+    let blk_stack_y = Vec.new<f32>()
+    let blk_stack_kind = Vec.new<str>()
+    let blk_stack_lbl = Vec.new<str>()
+    let act_start = Vec.filled<Option<f32>>(n_p, Option<f32>.None)
+    let max_right = cur_x - col_gap[n_p - 1u64] + pad
+    let min_left: f32 = pad
+
+    for ei in 0u64..events.len() {
+        match events[ei] {
+            .BlockStart { kind, label } => {
+                blk_stack_y.push(cur_y)
+                blk_stack_kind.push(kind.clone())
+                blk_stack_lbl.push(label.clone())
+                cur_y = cur_y + 34.0
+            }
+            .BlockDivider { label, .. } => {
+                let fx0 = p_cx[0u64] - p_w[0u64] * 0.5 - 12.0
+                let fx1 = p_cx[n_p - 1u64] + p_w[n_p - 1u64] * 0.5 + 12.0
+                strokes.push(MmdStroke {
+                    kind: .Line
+                    p0: MmdPt.new(fx0, cur_y)
+                    p1: MmdPt.new(fx1, cur_y)
+                    color: th.sub_border
+                    width: 1.25
+                    dash_period: 6.0
+                    layer: 0u8
+                    role: .SubgraphBorder
+                })
+                if !label.is_empty() {
+                    let lw = mmd_measure_line("[$label]", 11.5, 600u16)
+                    labels.push(MmdLabel {
+                        text: "[$label]"
+                        x: fx0 + 12.0
+                        y: cur_y + 5.0
+                        w: lw + 12.0
+                        h: mmd_line_height(11.5)
+                        size_pt: 11.5
+                        weight: 600u16
+                        align: .Left
+                        color: th.sub_title
+                        role: .SubgraphTitle
+                    })
+                }
+                cur_y = cur_y + 28.0
+            }
+            .BlockEnd => {
+                if !blk_stack_y.is_empty() {
+                    let top_y = blk_stack_y.try_pop() ?? cur_y
+                    let kind = blk_stack_kind.try_pop() ?? "block"
+                    let lbl = blk_stack_lbl.try_pop() ?? ""
+                    let depth_off = blk_stack_y.len().to_f32() * 8.0
+                    let fx0 = p_cx[0u64] - p_w[0u64] * 0.5 - 16.0 + depth_off
+                    let fx1 = p_cx[n_p - 1u64] + p_w[n_p - 1u64] * 0.5 + 16.0 - depth_off
+                    let fh = (cur_y + 8.0) - top_y
+                    fills.push(MmdRectFill {
+                        x: fx0
+                        y: top_y
+                        w: fx1 - fx0
+                        h: fh
+                        radius: 6.0
+                        fill: th.sub_fill
+                        border_w: 1.25
+                        border_color: th.sub_border
+                        layer: 0u8
+                        fill_role: .SubgraphFill
+                        border_role: .SubgraphBorder
+                    })
+                    let tag_w = std.f32.max(46.0, mmd_measure_line(kind, 11.5, 700u16) + 18.0)
+                    fills.push(MmdRectFill {
+                        x: fx0
+                        y: top_y
+                        w: tag_w
+                        h: 22.0
+                        radius: 4.0
+                        fill: th.pill_fill
+                        border_w: 1.0
+                        border_color: th.sub_border
+                        layer: 2u8
+                        fill_role: .PillFill
+                        border_role: .SubgraphBorder
+                    })
+                    labels.push(MmdLabel {
+                        text: move kind
+                        x: fx0
+                        y: top_y + 3.0
+                        w: tag_w
+                        h: mmd_line_height(11.5)
+                        size_pt: 11.5
+                        weight: 700u16
+                        align: .Center
+                        color: th.sub_title
+                        role: .SubgraphTitle
+                    })
+                    if !lbl.is_empty() {
+                        let lw = mmd_measure_line("[$lbl]", 11.5, 500u16)
+                        labels.push(MmdLabel {
+                            text: "[$lbl]"
+                            x: fx0 + tag_w + 10.0
+                            y: top_y + 3.0
+                            w: lw + 12.0
+                            h: mmd_line_height(11.5)
+                            size_pt: 11.5
+                            weight: 500u16
+                            align: .Left
+                            color: th.sub_title
+                            role: .SubgraphTitle
+                        })
+                    }
+                    cur_y = cur_y + 20.0
+                }
+            }
+            .Activate { who, on } => {
+                if on {
+                    if act_start[who] is .None { act_start[who] = .Some(cur_y) }
+                } else if act_start[who] is .Some(sy) {
+                    act_start[who] = .None
+                    fills.push(MmdRectFill {
+                        x: p_cx[who] - 5.0
+                        y: sy
+                        w: 10.0
+                        h: std.f32.max(16.0, cur_y - sy)
+                        radius: 2.0
+                        fill: th.accent_fill
+                        border_w: 1.0
+                        border_color: th.accent_border
+                        layer: 2u8
+                        fill_role: .AccentFill
+                        border_role: .AccentBorder
+                    })
+                }
+            }
+            .Note { p_left, p_right, side, text } => {
+                let mt = mmd_wrap_text(text, 11.5, 400u16, 170.0)
+                let nw = std.f32.max(84.0, mt.w + 22.0)
+                let nh = std.f32.max(30.0, mt.h + 14.0)
+                let nx = if side == 0u8 {
+                    p_cx[p_left] - nw - 16.0
+                } else if side == 1u8 {
+                    p_cx[p_left] + 16.0
+                } else {
+                    (p_cx[p_left] + p_cx[p_right]) * 0.5 - nw * 0.5
+                }
+                if nx < min_left { min_left = nx - 12.0 }
+                if nx + nw + pad > max_right { max_right = nx + nw + pad }
+                fills.push(MmdRectFill {
+                    x: nx
+                    y: cur_y
+                    w: nw
+                    h: nh
+                    radius: 4.0
+                    fill: th.note_fill
+                    border_w: 1.25
+                    border_color: th.note_border
+                    layer: 2u8
+                    fill_role: .NoteFill
+                    border_role: .NoteBorder
+                })
+                let sy = cur_y + (nh - mt.h) * 0.5
+                for k in 0u64..mt.lines.len() {
+                    labels.push(MmdLabel {
+                        text: mt.lines[k].clone()
+                        x: nx + 4.0
+                        y: sy + k.to_f32() * mt.line_h
+                        w: nw - 8.0
+                        h: mt.line_h
+                        size_pt: 11.5
+                        weight: 400u16
+                        align: .Center
+                        color: th.node_text
+                        role: .NodeText
+                    })
+                }
+                cur_y = cur_y + nh + 18.0
+            }
+            .Msg { from, to, label, dotted, head, act_delta } => {
+                let dash_p: f32 = if dotted { 6.5 } else { 0.0 }
+                if from == to {
+                    let x0 = p_cx[from]
+                    let loop_w: f32 = 42.0
+                    let loop_h: f32 = 28.0
+                    let pts: [MmdPt; 4] = [
+                        MmdPt.new(x0, cur_y),
+                        MmdPt.new(x0 + loop_w, cur_y),
+                        MmdPt.new(x0 + loop_w, cur_y + loop_h),
+                        MmdPt.new(x0, cur_y + loop_h),
+                    ]
+                    mmd_emit_rounded_polyline(pts, 6.0, 1.5, dash_p, th.edge_line, .EdgeLine, .None, head, 1u8, mut strokes)
+                    mmd_emit_arrowhead(head, pts[3u64], pts[2u64], 1.5, th.edge_line, .EdgeLine, mut tris, mut strokes)
+                    if !label.is_empty() {
+                        let lw = mmd_measure_line(label, msg_pt, 500u16)
+                        if x0 + loop_w + lw + 28.0 > max_right { max_right = x0 + loop_w + lw + 28.0 }
+                        labels.push(MmdLabel {
+                            text: label.clone()
+                            x: x0 + loop_w + 10.0
+                            y: cur_y + (loop_h - mmd_line_height(msg_pt)) * 0.5
+                            w: lw + 12.0
+                            h: mmd_line_height(msg_pt)
+                            size_pt: msg_pt
+                            weight: 500u16
+                            align: .Left
+                            color: th.node_text
+                            is_edge_label: true
+                            role: .NodeText
+                        })
+                    }
+                    cur_y = cur_y + loop_h + 24.0
+                } else {
+                    let x0 = p_cx[from]
+                    let x1 = p_cx[to]
+                    let y_line = cur_y + 18.0
+                    let pts: [MmdPt; 2] = [MmdPt.new(x0, y_line), MmdPt.new(x1, y_line)]
+                    mmd_emit_rounded_polyline(pts, 0.0, 1.5, dash_p, th.edge_line, .EdgeLine, .None, head, 1u8, mut strokes)
+                    mmd_emit_arrowhead(head, pts[1u64], pts[0u64], 1.5, th.edge_line, .EdgeLine, mut tris, mut strokes)
+                    if !label.is_empty() {
+                        let lx = std.f32.min(x0, x1)
+                        let span = std.f32.abs(x1 - x0)
+                        labels.push(MmdLabel {
+                            text: label.clone()
+                            x: lx + 6.0
+                            y: cur_y - 2.0
+                            w: std.f32.max(20.0, span - 12.0)
+                            h: mmd_line_height(msg_pt)
+                            size_pt: msg_pt
+                            weight: 500u16
+                            align: .Center
+                            color: th.node_text
+                            is_edge_label: true
+                            role: .NodeText
+                        })
+                    }
+                    if act_delta > 0i8 {
+                        if act_start[to] is .None { act_start[to] = .Some(y_line) }
+                    } else if act_delta < 0i8 {
+                        if act_start[from] is .Some(sy) {
+                            act_start[from] = .None
+                            fills.push(MmdRectFill {
+                                x: p_cx[from] - 5.0
+                                y: sy
+                                w: 10.0
+                                h: std.f32.max(14.0, y_line - sy)
+                                radius: 2.0
+                                fill: th.accent_fill
+                                border_w: 1.0
+                                border_color: th.accent_border
+                                layer: 2u8
+                                fill_role: .AccentFill
+                                border_role: .AccentBorder
+                            })
+                        }
+                    }
+                    cur_y = y_line + 26.0
+                }
+            }
+        }
+    }
+
+    // Close any still-open activation bars.
+    for i in 0u64..n_p {
+        if act_start[i] is .Some(sy) {
+            fills.push(MmdRectFill {
+                x: p_cx[i] - 5.0
+                y: sy
+                w: 10.0
+                h: std.f32.max(14.0, cur_y - sy)
+                radius: 2.0
+                fill: th.accent_fill
+                border_w: 1.0
+                border_color: th.accent_border
+                layer: 2u8
+                fill_role: .AccentFill
+                border_role: .AccentBorder
+            })
+        }
+    }
+
+    let bot_y = cur_y + 6.0
+    let out_nodes = Vec.with_capacity<MmdNodeGeom>(n_p)
+    // Emit lifelines (layer 1 dashed) and top + bottom participant boxes (layer 2).
+    for i in 0u64..n_p {
+        let cx = p_cx[i]
+        let w = p_w[i]
+        let r_top = MmdRect.new(cx - w * 0.5, pad, w, box_h)
+        let r_bot = MmdRect.new(cx - w * 0.5, bot_y, w, box_h)
+        strokes.push(MmdStroke {
+            kind: .Line
+            p0: MmdPt.new(cx, r_top.bottom())
+            p1: MmdPt.new(cx, r_bot.y)
+            color: th.sub_border
+            width: 1.25
+            dash_period: 7.0
+            dash_duty: 0.5
+            layer: 1u8
+            role: .SubgraphBorder
+        })
+        let rad: f32 = if parts[i].is_actor { box_h * 0.5 } else { 6.0 }
+        fills.push(MmdRectFill { x: r_top.x, y: r_top.y, w: r_top.w, h: r_top.h, radius: rad, fill: th.node_fill, border_w: 1.5, border_color: th.node_border, layer: 2u8, fill_role: .NodeFill, border_role: .NodeBorder })
+        fills.push(MmdRectFill { x: r_bot.x, y: r_bot.y, w: r_bot.w, h: r_bot.h, radius: rad, fill: th.node_fill, border_w: 1.5, border_color: th.node_border, layer: 2u8, fill_role: .NodeFill, border_role: .NodeBorder })
+        let lh = mmd_line_height(font_pt)
+        labels.push(MmdLabel {
+            text: parts[i].label.clone()
+            x: r_top.x + 4.0
+            y: r_top.cy() - lh * 0.5
+            w: r_top.w - 8.0
+            h: lh
+            size_pt: font_pt
+            weight: 600u16
+            align: .Center
+            color: th.node_text
+            role: .NodeText
+        })
+        labels.push(MmdLabel {
+            text: parts[i].label.clone()
+            x: r_bot.x + 4.0
+            y: r_bot.cy() - lh * 0.5
+            w: r_bot.w - 8.0
+            h: lh
+            size_pt: font_pt
+            weight: 600u16
+            align: .Center
+            color: th.node_text
+            role: .NodeText
+        })
+        out_nodes.push(MmdNodeGeom { key: parts[i].id.clone(), shape: .Rounded, rect: r_top, subgraph: .None })
+    }
+
+    let shift_x = if min_left < pad { pad - min_left } else { 0.0 }
+    if shift_x > 0.1 {
+        for f in mut fills { f.x = f.x + shift_x }
+        for t in mut tris {
+            t.a.x = t.a.x + shift_x
+            t.b.x = t.b.x + shift_x
+            t.c.x = t.c.x + shift_x
+        }
+        for s in mut strokes {
+            s.p0.x = s.p0.x + shift_x
+            if s.kind is .Line { s.p1.x = s.p1.x + shift_x }
+            else if s.kind is .QuadBezier {
+                s.ctrl.x = s.ctrl.x + shift_x
+                s.p1.x = s.p1.x + shift_x
+            }
+        }
+        for lbl in mut labels { lbl.x = lbl.x + shift_x }
+        for nd in mut out_nodes { nd.rect.x = nd.rect.x + shift_x }
+    }
+
+    MmdScene {
+        width: max_right + shift_x
+        height: bot_y + box_h + pad
+        fills: move fills
+        tris: move tris
+        strokes: move strokes
+        labels: move labels
+        nodes: move out_nodes
+        subgraphs: Vec.new<MmdSubGeom>()
+    }
+}
+
+priv fn mmd_layout_sequence(src: str, dark: bool) -> Result<MmdScene, str> {
+    match parse_sequence_diagram(src) {
+        .Ok(diag) => .Ok(render_sequence_diagram(diag, dark))
+        .Err(msg) => .Err(move msg)
+    }
+}

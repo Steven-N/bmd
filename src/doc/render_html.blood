@@ -1,0 +1,553 @@
+namespace bmd
+
+// ============================================================================
+// Standalone HTML5 Renderer (`--html`)
+//   Single-pass extension scan, Primer Dark/Light CSS, YAML frontmatter table,
+//   GitHub Alerts, GFM Footnotes, offline W3C MathML Core, and Mermaid SVGs.
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct HtmlExtCssFlags {
+    priv dark: bool
+    priv has_fm: bool
+    priv has_alerts: bool
+    priv has_footnotes: bool
+    priv has_math: bool
+}
+
+priv struct HtmlRenderPlan {
+    priv title: str
+    priv dark: bool
+    priv mask: ExtScanMask
+}
+
+/// Push Primer Dark/Light CSS for Frontmatter, Alerts, Footnotes, and MathML (only when needed).
+priv fn push_extension_html_css(mut out: std.bytes.Bytes, flags: HtmlExtCssFlags) {
+    let border = if flags.dark { "#30363d" } else { "#d0d7de" }
+    let card = if flags.dark { "#161b22" } else { "#f6f8fa" }
+    let muted = if flags.dark { "#8b949e" } else { "#656d76" }
+    if flags.has_fm {
+        out.push_str(".bmd-frontmatter{width:100%;border-collapse:collapse;margin:0 0 1.5rem;font-size:.9rem;background:")
+        out.push_str(card)
+        out.push_str(";border:1px solid ")
+        out.push_str(border)
+        out.push_str(";border-radius:8px;overflow:hidden;}.bmd-frontmatter th{width:24%;color:")
+        out.push_str(muted)
+        out.push_str(";font-weight:600;text-align:left;vertical-align:top;padding:.45rem .75rem;border:1px solid ")
+        out.push_str(border)
+        out.push_str(";}.bmd-frontmatter td{padding:.45rem .75rem;border:1px solid ")
+        out.push_str(border)
+        out.push_str(";}.bmd-fm-chip{display:inline-block;padding:.1rem .45rem;margin:.1rem .25rem .1rem 0;border-radius:999px;font-size:.82em;border:1px solid ")
+        out.push_str(border)
+        out.push_str(";}\n")
+    }
+    if flags.has_alerts {
+        out.push_str(".markdown-alert{padding:.65rem 1rem;margin:1rem 0;color:inherit;border-left:.25rem solid var(--al-b);background:var(--al-bg);border-radius:0 8px 8px 0;}.markdown-alert>:first-child{margin-top:0;}.markdown-alert>:last-child{margin-bottom:0;}.markdown-alert-title{display:flex;align-items:center;gap:.5rem;font-weight:600;line-height:1.2;margin:0 0 .45rem;color:var(--al-fg);}.markdown-alert-title svg{fill:currentColor;flex-shrink:0;}")
+        if flags.dark {
+            out.push_str(".markdown-alert-note{--al-b:#1f6feb;--al-fg:#4493f8;--al-bg:rgba(56,139,253,.10);}.markdown-alert-tip{--al-b:#238636;--al-fg:#3fb950;--al-bg:rgba(46,160,67,.15);}.markdown-alert-important{--al-b:#8957e5;--al-fg:#ab7df8;--al-bg:rgba(171,125,248,.15);}.markdown-alert-warning{--al-b:#9e6a03;--al-fg:#d29922;--al-bg:rgba(187,128,9,.15);}.markdown-alert-caution{--al-b:#da3633;--al-fg:#f85149;--al-bg:rgba(248,81,73,.10);}\n")
+        } else {
+            out.push_str(".markdown-alert-note{--al-b:#0969da;--al-fg:#0969da;--al-bg:#ddf4ff;}.markdown-alert-tip{--al-b:#1a7f37;--al-fg:#1a7f37;--al-bg:#dafbe1;}.markdown-alert-important{--al-b:#8250df;--al-fg:#8250df;--al-bg:#fbefff;}.markdown-alert-warning{--al-b:#9a6700;--al-fg:#9a6700;--al-bg:#fff8c5;}.markdown-alert-caution{--al-b:#cf222e;--al-fg:#d1242f;--al-bg:#ffebe9;}\n")
+        }
+    }
+    if flags.has_footnotes {
+        out.push_str(".footnotes{margin-top:2rem;padding-top:1rem;border-top:1px solid ")
+        out.push_str(border)
+        out.push_str(";font-size:.9rem;color:")
+        out.push_str(muted)
+        out.push_str(";}.footnotes ol{padding-left:1.5rem;}.footnote-ref a,.footnote-backref{text-decoration:none;padding:0 .12em;}\n")
+    }
+    if flags.has_math {
+        out.push_str("math{font-family:'Cambria Math','STIX Two Math','Latin Modern Math',math;}.bmd-math-display{margin:1.1rem 0;text-align:center;overflow-x:auto;}.bmd-math-display-inline{display:block;margin:.75rem 0;text-align:center;overflow-x:auto;}.bmd-math-fallback{background:")
+        out.push_str(card)
+        out.push_str(";border:1px solid ")
+        out.push_str(border)
+        out.push_str(";border-radius:4px;padding:.1em .35em;font-size:.9em;}\n")
+    }
+}
+
+priv fn write_frontmatter_html(mut out: std.bytes.Bytes, fm: Frontmatter) {
+    if fm.entries.is_empty() { return }
+    out.push_str("<table class=\"bmd-frontmatter\"><tbody>\n")
+    for i in 0u64..fm.entries.len() {
+        let e = fm.entries[i]
+        out.push_str("<tr><th>")
+        push_xml_escaped(mut out, e.key, false)
+        out.push_str("</th><td>")
+        if !e.items.is_empty() {
+            for k in 0u64..e.items.len() {
+                out.push_str("<span class=\"bmd-fm-chip\">")
+                push_xml_escaped(mut out, e.items[k], false)
+                out.push_str("</span>")
+            }
+        } else {
+            push_xml_escaped(mut out, e.value, false)
+        }
+        out.push_str("</td></tr>\n")
+    }
+    out.push_str("</tbody></table>\n")
+}
+
+priv fn push_footnote_ref_html(mut out: std.bytes.Bytes, fn_entry: ResolvedFootnote, num: u64, ref_ix: u64) {
+    out.push_str("<sup class=\"footnote-ref\"><a href=\"#fn-")
+    push_fn_id_escaped(mut out, fn_entry.label)
+    out.push_str("\" id=\"fnref-")
+    push_fn_id_escaped(mut out, fn_entry.label)
+    if ref_ix > 1u64 {
+        out.push_byte('-')
+        out.push_u64(ref_ix)
+    }
+    out.push_str("\" data-footnote-ref>")
+    out.push_u64(num)
+    out.push_str("</a></sup>")
+}
+
+/// Ultra-fast SIMD path when only MathML / Footnote sentinels need splicing (no alerts).
+@overflow(wrap)
+priv fn write_html_sentinels_only(
+    mut out: std.bytes.Bytes,
+    hb: [u8],
+    math_spans: [ExtractedMath],
+    footnotes: [ResolvedFootnote],
+) {
+    let n = hb.len()
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        let hit = std.bytes.find_byte(hb, i, n, 0xEEu8)
+        if hit >= n { break }
+        if try_decode_math_sentinel(hb, hit) is .Some((idx, next_i)) {
+            if idx < math_spans.len() {
+                let is_sole_p = math_spans[idx].display
+                    && hit >= run_start + 3u64
+                    && bytes_match_exact(hb, hit - 3u64, "<p>")
+                    && bytes_match_exact(hb, next_i, "</p>")
+                if is_sole_p {
+                    let p_start = hit - 3u64
+                    if p_start > run_start { out.push_bytes(hb[run_start..p_start]) }
+                    write_math_html(mut out, math_spans[idx].tex, MathHtmlMode.DisplayBlock)
+                    i = next_i + 4u64
+                    run_start = i
+                    continue
+                }
+                if hit > run_start { out.push_bytes(hb[run_start..hit]) }
+                let mode = if math_spans[idx].display { MathHtmlMode.DisplayInline } else { MathHtmlMode.Inline }
+                write_math_html(mut out, math_spans[idx].tex, mode)
+                i = next_i
+                run_start = i
+                continue
+            }
+        } else if try_decode_fn_sentinel(hb, hit) is .Some((num, ref_ix, next_i)) {
+            if num >= 1u64 && num <= footnotes.len() {
+                if hit > run_start { out.push_bytes(hb[run_start..hit]) }
+                push_footnote_ref_html(mut out, footnotes[num - 1u64], num, ref_ix)
+                i = next_i
+                run_start = i
+                continue
+            }
+        }
+        i = hit + 1u64
+    }
+    if run_start < n {
+        out.push_bytes(hb[run_start..n])
+    }
+}
+
+/// Combined Alerts + Sentinels SIMD path: jump directly to next `<` or `0xEE`.
+@overflow(wrap)
+priv fn write_html_alerts_and_sentinels(
+    mut out: std.bytes.Bytes,
+    hb: [u8],
+    has_sent: bool,
+    math_spans: [ExtractedMath],
+    footnotes: [ResolvedFootnote],
+) {
+    let n = hb.len()
+    let bq_depth: u64 = 0u64
+    let li_depth: u64 = 0u64
+    let in_alert = false
+    let alert_depth: u64 = 0u64
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    let next_lt = std.bytes.find_byte(hb, 0u64, n, '<')
+    let next_ee = if has_sent { std.bytes.find_byte(hb, 0u64, n, 0xEEu8) } else { n }
+
+    while i < n {
+        if next_lt < i { next_lt = std.bytes.find_byte(hb, i, n, '<') }
+        if has_sent && next_ee < i { next_ee = std.bytes.find_byte(hb, i, n, 0xEEu8) }
+        let target = if next_lt < next_ee { next_lt } else { next_ee }
+        if target >= n { break }
+        i = target
+        let c = hb[i]
+
+        // Unwrap `<p>\u{E000}N\u{E001}</p>` for standalone display math so HTML5 never nests `<div>` in `<p>`.
+        if c == '<' && has_sent && bytes_match_exact(hb, i, "<p>") {
+            if try_decode_math_sentinel(hb, i + 3u64) is .Some((idx, after_sent)) {
+                if bytes_match_exact(hb, after_sent, "</p>") && idx < math_spans.len() && math_spans[idx].display {
+                    if i > run_start { out.push_bytes(hb[run_start..i]) }
+                    write_math_html(mut out, math_spans[idx].tex, MathHtmlMode.DisplayBlock)
+                    i = after_sent + 4u64
+                    run_start = i
+                    continue
+                }
+            }
+        }
+        if c == 0xEEu8 && has_sent {
+            if try_decode_math_sentinel(hb, i) is .Some((idx, next_i)) {
+                if idx < math_spans.len() {
+                    if i > run_start { out.push_bytes(hb[run_start..i]) }
+                    let mode = if math_spans[idx].display { MathHtmlMode.DisplayInline } else { MathHtmlMode.Inline }
+                    write_math_html(mut out, math_spans[idx].tex, mode)
+                    i = next_i
+                    run_start = i
+                    continue
+                }
+            } else if try_decode_fn_sentinel(hb, i) is .Some((num, ref_ix, next_i)) {
+                if num >= 1u64 && num <= footnotes.len() {
+                    if i > run_start { out.push_bytes(hb[run_start..i]) }
+                    push_footnote_ref_html(mut out, footnotes[num - 1u64], num, ref_ix)
+                    i = next_i
+                    run_start = i
+                    continue
+                }
+            }
+        }
+        if c == '<' {
+            if bytes_match_exact(hb, i, "<li") && (i + 3u64 < n && (hb[i + 3u64] == '>' || hb[i + 3u64] == ' ')) {
+                li_depth = li_depth + 1u64
+            } else if bytes_match_exact(hb, i, "</li>") {
+                if li_depth > 0u64 { li_depth = li_depth - 1u64 }
+            } else if bytes_match_exact(hb, i, "<blockquote>") {
+                if bq_depth == 0u64 && li_depth == 0u64 && !in_alert {
+                    if match_html_alert_start(hb, i) is .Some((kind, next_i, reopen_p)) {
+                        if i > run_start { out.push_bytes(hb[run_start..i]) }
+                        out.push_str("<div class=\"markdown-alert markdown-alert-")
+                        out.push_str(alert_slug(kind))
+                        out.push_str("\">\n<p class=\"markdown-alert-title\">")
+                        out.push_str(alert_octicon_svg(kind))
+                        out.push_str(alert_title(kind))
+                        out.push_str("</p>\n")
+                        if reopen_p { out.push_str("<p>") }
+                        bq_depth = 1u64
+                        in_alert = true
+                        alert_depth = 1u64
+                        i = next_i
+                        run_start = i
+                        continue
+                    }
+                }
+                bq_depth = bq_depth + 1u64
+            } else if bytes_match_exact(hb, i, "</blockquote>") {
+                if in_alert && bq_depth == alert_depth {
+                    if i > run_start { out.push_bytes(hb[run_start..i]) }
+                    out.push_str("</div>")
+                    in_alert = false
+                    bq_depth = 0u64
+                    i = i + 13u64
+                    run_start = i
+                    continue
+                }
+                if bq_depth > 0u64 { bq_depth = bq_depth - 1u64 }
+            }
+        }
+        i = i + 1u64
+    }
+    if run_start < n {
+        out.push_bytes(hb[run_start..n])
+    }
+}
+
+/// Single-pass SIMD-accelerated O(n) HTML post-processor that rewrites top-level GitHub Alerts
+/// and splices MathML (`\u{E000}..\u{E001}`) & Footnote (`\u{E010}..\u{E011}`) PUA sentinels.
+priv fn write_postprocessed_html(
+    mut out: std.bytes.Bytes,
+    html: str,
+    check_alerts: bool,
+    math_spans: [ExtractedMath],
+    footnotes: [ResolvedFootnote],
+) {
+    let hb: [u8] = html
+    let has_sent = (!math_spans.is_empty() || !footnotes.is_empty()) && has_pua_sentinel(hb)
+    if !check_alerts && !has_sent {
+        out.push_bytes(hb)
+        return
+    }
+    if !check_alerts {
+        write_html_sentinels_only(mut out, hb, math_spans, footnotes)
+    } else {
+        write_html_alerts_and_sentinels(mut out, hb, has_sent, math_spans, footnotes)
+    }
+}
+
+/// Append `<section class="footnotes" data-footnotes><ol>...</ol></section>` to HTML output.
+@overflow(wrap)
+priv fn write_footnotes_section_html(
+    mut out: std.bytes.Bytes,
+    footnotes: [ResolvedFootnote],
+    math_spans: [ExtractedMath],
+) {
+    if footnotes.is_empty() { return }
+    out.push_str("\n<section class=\"footnotes\" data-footnotes>\n<ol>\n")
+    let local_math = Vec.new<ExtractedMath>()
+    for fi in 0u64..footnotes.len() {
+        let f = footnotes[fi]
+        out.push_str("<li id=\"fn-")
+        push_fn_id_escaped(mut out, f.label)
+        out.push_str("\">\n")
+
+        // Shield any inline or fenced math inside this footnote body.
+        let f_bytes: [u8] = f.body
+        let fmask = scan_ext_mask(f_bytes)
+        local_math.clear()
+        let shielded_opt = if fmask.has_dollar || fmask.has_math_fence {
+            shield_document_math(
+                f.body,
+                MathShieldFlags {
+                    has_dollar: fmask.has_dollar
+                    has_math_fence: fmask.has_math_fence
+                    unicode_direct_for_ansi: false
+                },
+                mut local_math,
+            )
+        } else {
+            Option<str>.None
+        }
+        let raw_item = match shielded_opt {
+            .Some(sh) => md.to_html(sh)
+            .None => md.to_html(f.body)
+        }
+        let item_buf = std.bytes.Bytes.with_capacity(raw_item.len() + 128u64)
+        if !local_math.is_empty() {
+            write_postprocessed_html(mut item_buf, raw_item, false, local_math.view_of(), footnotes)
+        } else {
+            write_postprocessed_html(mut item_buf, raw_item, false, math_spans, footnotes)
+        }
+        let item_html = item_buf.into_str_lossy()
+        let ib: [u8] = item_html
+        let trim_end = ib.len()
+        while trim_end > 0u64 && (ib[trim_end - 1u64] == '\n' || ib[trim_end - 1u64] == '\r') {
+            trim_end = trim_end - 1u64
+        }
+        let ends_with_p = trim_end >= 4u64 && bytes_match_exact(ib, trim_end - 4u64, "</p>")
+        if ends_with_p {
+            out.push_bytes(ib[0u64..(trim_end - 4u64)])
+            out.push_byte(' ')
+        } else {
+            out.push_bytes(ib[0u64..trim_end])
+            if trim_end > 0u64 { out.push_byte('\n') }
+        }
+        // Emit backref link(s) with VS15 (`↩︎`) so macOS/iOS doesn't render an emoji button.
+        let rc = if f.ref_count > 0u64 { f.ref_count } else { 1u64 }
+        for ri in 1u64..(rc + 1u64) {
+            if ri > 1u64 { out.push_byte(' ') }
+            out.push_str("<a href=\"#fnref-")
+            push_fn_id_escaped(mut out, f.label)
+            if ri > 1u64 {
+                out.push_byte('-')
+                out.push_u64(ri)
+            }
+            out.push_str("\" class=\"footnote-backref\" data-footnote-backref aria-label=\"Back to reference ")
+            out.push_u64(f.number)
+            out.push_str("\">↩&#xFE0E;")
+            if ri > 1u64 {
+                out.push_str("<sup class=\"footnote-ref\">")
+                out.push_u64(ri)
+                out.push_str("</sup>")
+            }
+            out.push_str("</a>")
+        }
+        if ends_with_p {
+            out.push_str("</p>\n")
+        } else {
+            out.push_byte('\n')
+        }
+        out.push_str("</li>\n")
+    }
+    out.push_str("</ol>\n</section>\n")
+}
+
+priv fn write_mermaid_diagrams_html(mut out: std.bytes.Bytes, body_src: str, dark: bool) {
+    let mermaid_seen: u64 = 0u64
+    md.parse_events(body_src, md.Flavor.Document) { batch, mut _ =>
+        for ev in batch.events {
+            if ev is .Code { info, text } {
+                let info_slice = info.slice(batch.text)
+                if is_mermaid_info_bytes(info_slice) {
+                    if mermaid_seen == 0u64 {
+                        out.push_str("\n<section class=\"bmd-diagrams\">\n")
+                    }
+                    mermaid_seen = mermaid_seen + 1u64
+                    let mmd_src = bytes_to_str_lossy_fast(text.slice(batch.text))
+                    match layout_mermaid_scene(mmd_src, dark, 780.0) {
+                        .Ready { scene } => {
+                            out.push_str("<div class=\"bmd-diagram\">")
+                            mmd_scene_write_svg(scene, dark, mut out)
+                            out.push_str("</div>\n")
+                        }
+                        .Failed { message, .. } => {
+                            out.push_str("<!-- ")
+                            push_xml_escaped(mut out, message, false)
+                            out.push_str(" -->\n")
+                        }
+                        .Pending => ()
+                    }
+                }
+            }
+        }
+    }
+    if mermaid_seen > 0u64 {
+        out.push_str("</section>\n")
+    }
+}
+
+priv fn render_html_finish(
+    plan: HtmlRenderPlan,
+    prep_src: str,
+    fm_opt: Option<Frontmatter>,
+    math_spans: [ExtractedMath],
+    footnotes: [ResolvedFootnote],
+    body_src: str,
+) -> str {
+    let has_footnotes = !footnotes.is_empty()
+    let maybe_math = plan.mask.has_dollar || plan.mask.has_math_fence
+    let has_math = !math_spans.is_empty() || (has_footnotes && maybe_math)
+    let has_fm_table = match fm_opt {
+        .Some(fm_ref) => !fm_ref.entries.is_empty()
+        .None => false
+    }
+
+    let raw_html = md.to_html(prep_src)
+    let out = std.bytes.Bytes.with_capacity(raw_html.len() + 4096u64)
+    let bg = if plan.dark { "#0d1117" } else { "#ffffff" }
+    let fg = if plan.dark { "#e6edf3" } else { "#1f2328" }
+    let muted = if plan.dark { "#8b949e" } else { "#656d76" }
+    let card = if plan.dark { "#161b22" } else { "#f6f8fa" }
+    let border = if plan.dark { "#30363d" } else { "#d0d7de" }
+    let accent = if plan.dark { "#58a6ff" } else { "#0969da" }
+
+    out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>")
+    push_xml_escaped(mut out, plan.title, false)
+    out.push_str("</title>\n<style>\n:root{color-scheme:")
+    out.push_str(if plan.dark { "dark" } else { "light" })
+    out.push_str(";}\nbody{margin:0;padding:2.5rem 1.5rem;background:")
+    out.push_str(bg)
+    out.push_str(";color:")
+    out.push_str(fg)
+    out.push_str(";font:16px/1.65 -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}\nmain{max-width:860px;margin:0 auto;}\nh1,h2{border-bottom:1px solid ")
+    out.push_str(border)
+    out.push_str(";padding-bottom:.3em;}\na{color:")
+    out.push_str(accent)
+    out.push_str(";}\ncode,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}\npre{background:")
+    out.push_str(card)
+    out.push_str(";border:1px solid ")
+    out.push_str(border)
+    out.push_str(";border-radius:8px;padding:1rem;overflow-x:auto;}\nblockquote{margin:1rem 0;padding:.25rem 1rem;border-left:4px solid ")
+    out.push_str(accent)
+    out.push_str(";color:")
+    out.push_str(muted)
+    out.push_str(";}\ntable{border-collapse:collapse;width:100%;margin:1rem 0;}th,td{border:1px solid ")
+    out.push_str(border)
+    out.push_str(";padding:.5rem .75rem;text-align:left;}th{background:")
+    out.push_str(card)
+    out.push_str(";}\n.bmd-diagram{background:")
+    out.push_str(card)
+    out.push_str(";border:1px solid ")
+    out.push_str(border)
+    out.push_str(";border-radius:10px;padding:1rem;margin:1.25rem 0;text-align:center;overflow-x:auto;}\n")
+
+    push_extension_html_css(
+        mut out,
+        HtmlExtCssFlags {
+            dark: plan.dark
+            has_fm: has_fm_table
+            has_alerts: plan.mask.has_alert
+            has_footnotes
+            has_math
+        },
+    )
+    out.push_str("</style>\n</head>\n<body>\n<main>\n")
+
+    if fm_opt is .Some(fm_val) {
+        write_frontmatter_html(mut out, fm_val)
+    }
+
+    write_postprocessed_html(mut out, raw_html, plan.mask.has_alert, math_spans, footnotes)
+
+    if has_footnotes {
+        write_footnotes_section_html(mut out, footnotes, math_spans)
+    }
+
+    // Only run the second md.parse_events pass when the single-pass scan actually found a Mermaid fence.
+    if plan.mask.has_mermaid {
+        write_mermaid_diagrams_html(mut out, body_src, plan.dark)
+    }
+
+    out.push_str("\n</main>\n</body>\n</html>\n")
+    out.into_str_lossy()
+}
+
+priv fn render_html_after_fn(
+    plan: HtmlRenderPlan,
+    step1_src: str,
+    fm_opt: Option<Frontmatter>,
+    footnotes: [ResolvedFootnote],
+    body_src: str,
+) -> str {
+    let math_spans = Vec.new<ExtractedMath>()
+    let shielded_opt = if plan.mask.has_dollar || plan.mask.has_math_fence {
+        shield_document_math(
+            step1_src,
+            MathShieldFlags {
+                has_dollar: plan.mask.has_dollar
+                has_math_fence: plan.mask.has_math_fence
+                unicode_direct_for_ansi: false
+            },
+            mut math_spans,
+        )
+    } else {
+        Option<str>.None
+    }
+    match shielded_opt {
+        .Some(s) => render_html_finish(plan, s, fm_opt, math_spans.view_of(), footnotes, body_src)
+        .None => render_html_finish(plan, step1_src, fm_opt, math_spans.view_of(), footnotes, body_src)
+    }
+}
+
+/// Render Markdown to a standalone HTML5 document with YAML frontmatter, GitHub Alerts,
+/// GFM Footnotes, offline W3C MathML Core, and inlined Mermaid SVGs.
+pub fn render_html_standalone(title: str, src: str, dark: bool) -> str {
+    let fm_split = split_frontmatter(src)
+    let body_src: view str = src[fm_split.body_start..src.len()]
+    let body_bytes: [u8] = body_src
+    let mask = scan_ext_mask(body_bytes)
+
+    let eff_title = if !title.is_empty() {
+        title.clone()
+    } else if fm_split.fm is .Some(fm_ref) {
+        match fm_ref.title {
+            .Some(t) => t.clone()
+            .None => ""
+        }
+    } else {
+        ""
+    }
+
+    let plan = HtmlRenderPlan {
+        title: move eff_title
+        dark
+        mask
+    }
+
+    let fn_res = if mask.has_fn_def {
+        process_footnotes(body_src, false)
+    } else {
+        FootnoteResult {
+            has_footnotes: false
+            clean_body: .None
+            footnotes: Vec.new<ResolvedFootnote>()
+        }
+    }
+    match fn_res.clean_body {
+        .Some(cb) => render_html_after_fn(plan, cb, fm_split.fm, fn_res.footnotes.view_of(), body_src)
+        .None => render_html_after_fn(plan, body_src, fm_split.fm, fn_res.footnotes.view_of(), body_src)
+    }
+}

@@ -146,14 +146,7 @@ def main() -> None:
     fp: dict[str, float] = {}
     fp["bmd (Blood native GUI + CLI)"] = dir_or_file_mb(BMD) or 0.0
     if glow:
-        fp["glow (Go CLI only)"] = dir_or_file_mb(Path(glow)) or 0.0
-    for app_label, app_path in [
-        ("Obsidian.app (Electron)", Path("/Applications/Obsidian.app")),
-        ("VS Code.app (Electron)", Path("/Applications/Visual Studio Code.app")),
-    ]:
-        sz = dir_or_file_mb(app_path)
-        if sz is not None:
-            fp[app_label] = sz
+        fp["glow (Go CLI)"] = dir_or_file_mb(Path(glow)) or 0.0
     results["footprint_mb"] = fp
 
     print(json.dumps(results, indent=2))

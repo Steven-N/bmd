@@ -1,0 +1,331 @@
+namespace bmd
+
+// ============================================================================
+// Native Mermaid State Diagram (`stateDiagram` / `stateDiagram-v2`) Parser
+// ============================================================================
+
+priv fn mmd_find_str(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn mmd_strip_quotes(s: str) -> str {
+    let t = s.trim()
+    let b: [u8] = t
+    if b.len() >= 2u64 {
+        let b0 = b[0u64]
+        let b1 = b[b.len() - 1u64]
+        if (b0 == '"' && b1 == '"') || (b0 == '\'' && b1 == '\'') {
+            return t[1u64..(b.len() - 1u64)].clone()
+        }
+    }
+    t.clone()
+}
+
+priv fn mmd_ensure_state_node(
+    mut nodes: Vec<MmdGraphNode>,
+    mut map: Map<str, u64>,
+    key: str,
+    shape: mermaid.NodeShape,
+    label: str,
+    sub: Option<u64>,
+) -> u64 {
+    if map.get_cloned_str(key) is .Some(idx) {
+        if nodes[idx].subgraph is .None && sub is .Some(s) {
+            nodes[idx].subgraph = .Some(s)
+        }
+        return idx
+    }
+    let idx = nodes.len()
+    map.insert(key.clone(), idx)
+    nodes.push(MmdGraphNode {
+        key: key.clone()
+        label: if label.is_empty() { key.clone() } else { label.clone() }
+        shape
+        subgraph: sub
+        style: mermaid.NodeStyle {}
+    })
+    idx
+}
+
+priv fn mmd_state_parse_transition(
+    raw: str,
+    ap: u64,
+    alen: u64,
+    cur_sub: Option<u64>,
+    mut nodes: Vec<MmdGraphNode>,
+    mut node_map: Map<str, u64>,
+    mut edges: Vec<MmdGraphEdge>,
+    mut start_cnt: u64,
+    mut end_cnt: u64,
+) {
+    let lhs = raw[0u64..ap].trim()
+    let rhs_all = raw[(ap + alen)..raw.len()].trim()
+    let rhs = rhs_all.clone()
+    let lbl: str = ""
+    if mmd_find_str(rhs_all, ":") is .Some(cp) {
+        rhs = rhs_all[0u64..cp].trim().clone()
+        lbl = rhs_all[(cp + 1u64)..rhs_all.len()].trim().clone()
+    }
+    if lhs.is_empty() || rhs.is_empty() { return }
+    let u = if lhs == "[*]" {
+        start_cnt = start_cnt + 1u64
+        let sk = "__start_${start_cnt}"
+        let idx = nodes.len()
+        nodes.push(MmdGraphNode {
+            key: move sk
+            label: ""
+            shape: .Circle
+            subgraph: cur_sub
+            style: mermaid.NodeStyle {}
+            fill_role: .NodeBorder
+            border_role: .NodeBorder
+        })
+        idx
+    } else {
+        mmd_ensure_state_node(mut nodes, mut node_map, lhs, .Rounded, lhs, cur_sub)
+    }
+    let v = if rhs == "[*]" {
+        end_cnt = end_cnt + 1u64
+        let ek = "__end_${end_cnt}"
+        let idx = nodes.len()
+        nodes.push(MmdGraphNode {
+            key: move ek
+            label: ""
+            shape: .DoubleCircle
+            subgraph: cur_sub
+            style: mermaid.NodeStyle {}
+            fill_role: .NodeFill
+            border_role: .NodeBorder
+        })
+        idx
+    } else {
+        mmd_ensure_state_node(mut nodes, mut node_map, rhs, .Rounded, rhs, cur_sub)
+    }
+    edges.push(MmdGraphEdge {
+        from: u
+        to: v
+        from_sub: .None
+        to_sub: .None
+        line: .Solid
+        head_from: .None
+        head_to: .Normal
+        label: move lbl
+        minlen: 1u8
+    })
+}
+
+/// Collapse composite-state shadow nodes: if `state X { ... }` has inner states AND an external
+/// transition referenced `X`, redirect edges entering/leaving `X` to the composite state's inner
+/// entry/exit state so `X` renders as a single unified composite subgraph rather than a duplicate box.
+@overflow(wrap)
+priv fn mmd_collapse_composite_shadows(
+    move nodes: Vec<MmdGraphNode>,
+    node_map: Map<str, u64>,
+    subgraphs: [MmdGraphSub],
+    mut edges: Vec<MmdGraphEdge>,
+) -> Vec<MmdGraphNode> {
+    if subgraphs.is_empty() || nodes.is_empty() {
+        return nodes
+    }
+    let n_orig = nodes.len()
+    let n_s = subgraphs.len()
+    let deleted = Vec.filled<bool>(n_orig, false)
+    for si in 0u64..n_s {
+        let skey = subgraphs[si].key
+        if node_map.get_cloned_str(skey) is .Some(shadow) {
+            let shadow_in_si = false
+            let cur_p = nodes[shadow].subgraph
+            let hops: u32 = 0u32
+            while cur_p is .Some(p) && hops < 32u32 {
+                if p == si { shadow_in_si = true; break }
+                cur_p = subgraphs[p].parent
+                hops = hops + 1u32
+            }
+            if shadow_in_si { continue }
+            let is_mem = Vec.filled<bool>(n_orig, false)
+            let mems = Vec.new<u64>()
+            for ni in 0u64..n_orig {
+                if deleted[ni] || ni == shadow { continue }
+                let cp = nodes[ni].subgraph
+                let h: u32 = 0u32
+                while cp is .Some(p) && h < 32u32 {
+                    if p == si {
+                        is_mem[ni] = true
+                        mems.push(ni)
+                        break
+                    }
+                    cp = subgraphs[p].parent
+                    h = h + 1u32
+                }
+            }
+            if mems.is_empty() { continue }
+            let in_int = Vec.filled<u32>(n_orig, 0u32)
+            let out_int = Vec.filled<u32>(n_orig, 0u32)
+            for ei in 0u64..edges.len() {
+                let eu = edges[ei].from
+                let ev = edges[ei].to
+                if is_mem[eu] && is_mem[ev] && eu != ev {
+                    out_int[eu] = out_int[eu] + 1u32
+                    in_int[ev] = in_int[ev] + 1u32
+                }
+            }
+            let entry_ni = mems[0u64]
+            for k in 0u64..mems.len() {
+                if in_int[mems[k]] == 0u32 { entry_ni = mems[k]; break }
+            }
+            let exit_ni = mems[mems.len() - 1u64]
+            let k = mems.len()
+            while k > 0u64 {
+                k = k - 1u64
+                if out_int[mems[k]] == 0u32 { exit_ni = mems[k]; break }
+            }
+            for ei in 0u64..edges.len() {
+                if edges[ei].to == shadow { edges[ei].to = entry_ni }
+                if edges[ei].from == shadow { edges[ei].from = exit_ni }
+            }
+            deleted[shadow] = true
+        }
+    }
+    let any_del = for ni in 0u64..n_orig {
+        if deleted[ni] { break true }
+    } else {
+        false
+    }
+    if !any_del {
+        return nodes
+    }
+    let remap = Vec.filled<u64>(n_orig, 0u64)
+    let new_nodes = Vec.new<MmdGraphNode>()
+    for ni in 0u64..n_orig {
+        if !deleted[ni] {
+            remap[ni] = new_nodes.len()
+            new_nodes.push(nodes[ni].clone())
+        }
+    }
+    for e in mut edges {
+        e.from = remap[e.from]
+        e.to = remap[e.to]
+    }
+    new_nodes
+}
+
+@overflow(wrap)
+priv fn mmd_parse_state_diagram(src: str) -> Result<MmdGraph, str> {
+    let dir = mermaid.Dir.Down
+    let nodes = Vec.new<MmdGraphNode>()
+    let node_map = Map.new<str, u64>()
+    let edges = Vec.new<MmdGraphEdge>()
+    let subgraphs = Vec.new<MmdGraphSub>()
+    let sub_stack = Vec.new<u64>()
+    let start_cnt: u64 = 0u64
+    let end_cnt: u64 = 0u64
+    let sb: [u8] = src
+    let sn = sb.len()
+    let saw_header = false
+    let pos: u64 = 0u64
+
+    while pos < sn {
+        let nl = std.bytes.find_byte(sb, pos, sn, '\n')
+        let (lo, hi) = ascii_trim_bounds(sb, pos, nl)
+        pos = if nl < sn { nl + 1u64 } else { sn }
+        if lo >= hi { continue }
+        let raw: view str = src[lo..hi]
+        if raw.starts_with("%%") { continue }
+        if !saw_header {
+            saw_header = true
+            continue
+        }
+        if raw == "}" {
+            let _ = sub_stack.try_pop()
+            continue
+        }
+        if raw.starts_with("direction ") {
+            let d = raw[10u64..raw.len()].trim()
+            if d == "LR" { dir = .Right }
+            else if d == "RL" { dir = .Left }
+            else if d == "BT" { dir = .Up }
+            else { dir = .Down }
+            continue
+        }
+        if raw.starts_with("note ") || raw.starts_with("end note") { continue }
+        let cur_sub: Option<u64> = if sub_stack.is_empty() { .None } else { .Some(sub_stack[sub_stack.len() - 1u64]) }
+
+        // Composite state: `state Name {` or `state "Title" as Id {`
+        if raw.starts_with("state ") && raw.ends_with("{") {
+            let inner = raw[6u64..(raw.len() - 1u64)].trim()
+            let key = inner.clone()
+            let title = inner.clone()
+            if mmd_find_str(inner, " as ") is .Some(as_pos) {
+                title = mmd_strip_quotes(inner[0u64..as_pos])
+                key = inner[(as_pos + 4u64)..inner.len()].trim().clone()
+            } else {
+                title = mmd_strip_quotes(inner)
+            }
+            let sid = subgraphs.len()
+            subgraphs.push(MmdGraphSub { key: move key, title: move title, parent: cur_sub, style: mermaid.NodeStyle {} })
+            sub_stack.push(sid)
+            continue
+        }
+
+        // State alias: `state "Label" as Id`
+        if raw.starts_with("state ") {
+            let rest = raw[6u64..raw.len()].trim()
+            if mmd_find_str(rest, " as ") is .Some(as_pos) {
+                let lbl = mmd_strip_quotes(rest[0u64..as_pos])
+                let key = rest[(as_pos + 4u64)..rest.len()].trim().clone()
+                if !key.is_empty() {
+                    let idx = mmd_ensure_state_node(mut nodes, mut node_map, key, .Rounded, lbl, cur_sub)
+                    nodes[idx].label = move lbl
+                }
+            }
+            continue
+        }
+
+        // Transition: `A --> B` or `A --> B : label`
+        let arrow_pos: Option<(u64, u64)> = if mmd_find_str(raw, "-->") is .Some(p) {
+            .Some((p, 3u64))
+        } else if mmd_find_str(raw, "->") is .Some(p) {
+            .Some((p, 2u64))
+        } else {
+            .None
+        }
+        if arrow_pos is .Some((ap, alen)) {
+            mmd_state_parse_transition(
+                raw, ap, alen, cur_sub,
+                mut nodes, mut node_map, mut edges, mut start_cnt, mut end_cnt,
+            )
+            continue
+        }
+
+        // State description: `StateId : Description text`
+        if mmd_find_str(raw, ":") is .Some(cp) {
+            let key = raw[0u64..cp].trim()
+            let desc = raw[(cp + 1u64)..raw.len()].trim()
+            if !key.is_empty() && !desc.is_empty() {
+                let idx = mmd_ensure_state_node(mut nodes, mut node_map, key, .Rounded, key, cur_sub)
+                if nodes[idx].label == key {
+                    nodes[idx].label = "$key\n$desc"
+                } else {
+                    let cur_l = nodes[idx].label.clone()
+                    nodes[idx].label = "$cur_l\n$desc"
+                }
+            }
+        }
+    }
+
+    let final_nodes = mmd_collapse_composite_shadows(move nodes, node_map, subgraphs.view_of(), mut edges)
+    if final_nodes.is_empty() {
+        return .Err("state diagram contains no states")
+    }
+    .Ok(MmdGraph {
+        dir
+        title: .None
+        nodes: move final_nodes
+        edges: move edges
+        subgraphs: move subgraphs
+    })
+}

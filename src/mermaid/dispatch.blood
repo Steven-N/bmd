@@ -1,0 +1,97 @@
+namespace bmd
+
+// ============================================================================
+// Top-Level Mermaid Header Sniffer & Unified Layout Dispatcher
+// ============================================================================
+
+@overflow(wrap)
+priv fn mmd_first_header_token(src: str) -> str {
+    let sb: [u8] = src
+    let n = sb.len()
+    let in_fm = false
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(sb, pos, n, '\n')
+        let (lo, hi) = ascii_trim_bounds(sb, pos, nl)
+        pos = if nl < n { nl + 1u64 } else { n }
+        if lo >= hi { continue }
+        if hi - lo >= 2u64 && sb[lo] == '%' && sb[lo + 1u64] == '%' { continue }
+        if hi - lo == 3u64 && sb[lo] == '-' && sb[lo + 1u64] == '-' && sb[lo + 2u64] == '-' {
+            in_fm = !in_fm
+            continue
+        }
+        if in_fm { continue }
+        let cut = lo
+        while cut < hi && sb[cut] != ' ' && sb[cut] != ';' && sb[cut] != '\t' {
+            cut = cut + 1u64
+        }
+        return src[lo..cut].clone()
+    }
+    ""
+}
+
+/// Unified entry point for laying out ANY Mermaid block into an `MmdScene` or structured fallback.
+pub fn layout_mermaid_scene(source: str, dark: bool, max_width: f32) -> MermaidAsset {
+    let hdr = mmd_first_header_token(source)
+    if hdr.is_empty() {
+        return .Failed {
+            title: "Empty Mermaid Diagram"
+            message: "No diagram statements found inside mermaid fence."
+            preview: ""
+            is_error: false
+        }
+    }
+    if std.text.eq_ignore_ascii_case(hdr, "sequenceDiagram") {
+        match mmd_layout_sequence(source, dark) {
+            .Ok(scene) => return .Ready { scene: move scene }
+            .Err(msg) => return .Failed {
+                title: "Mermaid Sequence Diagram Error"
+                message: move msg
+                preview: make_snippet_preview(source, 6u64, 480u64)
+                is_error: true
+            }
+        }
+    }
+    if std.text.eq_ignore_ascii_case(hdr, "stateDiagram") || std.text.eq_ignore_ascii_case(hdr, "stateDiagram-v2") {
+        match mmd_parse_state_diagram(source) {
+            .Ok(g) => return .Ready { scene: mmd_layout_graph(g, dark, max_width) }
+            .Err(msg) => return .Failed {
+                title: "Mermaid State Diagram Error"
+                message: move msg
+                preview: make_snippet_preview(source, 6u64, 480u64)
+                is_error: true
+            }
+        }
+    }
+    try {
+        let chart = mermaid.parse_flowchart(source, mermaid.Limits {})?
+        let g = mmd_graph_from_flowchart(chart)
+        let scene = mmd_layout_graph(g, dark, max_width)
+        .Ready { scene: move scene }
+    } catch {
+        mermaid.Error.Empty => .Failed {
+            title: "Empty Mermaid Diagram"
+            message: "No diagram statements found inside mermaid fence."
+            preview: ""
+            is_error: false
+        }
+        mermaid.Error.UnsupportedDiagram { header, .. } => .Failed {
+            title: "Mermaid · $header"
+            message: "Diagram type '$header' is not yet supported natively; showing source preview."
+            preview: make_snippet_preview(source, 6u64, 480u64)
+            is_error: false
+        }
+        mermaid.Error.Syntax { line, col, message } => .Failed {
+            title: "Mermaid Syntax Error"
+            message: "Line $line, col $col: $message"
+            preview: make_snippet_preview(source, 6u64, 480u64)
+            is_error: true
+        }
+        mermaid.Error.LimitExceeded { line, col, .. } => .Failed {
+            title: "Mermaid Limit Exceeded"
+            message: "Diagram exceeds safety limits near line $line, col $col."
+            preview: ""
+            is_error: true
+        }
+    }
+}

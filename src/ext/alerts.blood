@@ -1,0 +1,186 @@
+namespace bmd
+
+// ============================================================================
+// GitHub Alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum AlertKind {
+    Note
+    Tip
+    Important
+    Warning
+    Caution
+}
+
+pub fn alert_title(kind: AlertKind) -> str {
+    match kind {
+        .Note => "Note"
+        .Tip => "Tip"
+        .Important => "Important"
+        .Warning => "Warning"
+        .Caution => "Caution"
+    }
+}
+
+pub fn alert_icon(kind: AlertKind) -> str {
+    match kind {
+        .Note => "ⓘ"
+        .Tip => "✦"
+        .Important => "◈"
+        .Warning => "▲"
+        .Caution => "⊗"
+    }
+}
+
+priv fn alert_slug(kind: AlertKind) -> str {
+    match kind {
+        .Note => "note"
+        .Tip => "tip"
+        .Important => "important"
+        .Warning => "warning"
+        .Caution => "caution"
+    }
+}
+
+priv fn alert_ansi_color(kind: AlertKind) -> str {
+    match kind {
+        .Note => "\x1b[34m"
+        .Tip => "\x1b[32m"
+        .Important => "\x1b[35m"
+        .Warning => "\x1b[33m"
+        .Caution => "\x1b[31m"
+    }
+}
+
+priv fn alert_octicon_svg(kind: AlertKind) -> str {
+    match kind {
+        .Note => "<svg class=\"octicon octicon-info\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z\"></path></svg>"
+        .Tip => "<svg class=\"octicon octicon-light-bulb\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M8 1.5c-2.363 0-4 1.69-4 3.75 0 .984.424 1.625.984 2.304l.214.253c.223.264.47.556.673.848.284.411.537.896.621 1.49a.75.75 0 0 1-1.484.211c-.04-.282-.163-.547-.37-.847a8.456 8.456 0 0 0-.542-.68c-.084-.1-.173-.205-.268-.32C3.201 7.75 2.5 6.766 2.5 5.25 2.5 2.31 4.863 0 8 0s5.5 2.31 5.5 5.25c0 1.516-.701 2.5-1.328 3.259-.095.115-.184.22-.268.319-.207.245-.383.453-.541.681-.208.3-.33.565-.37.847a.751.751 0 0 1-1.485-.212c.084-.593.337-1.078.621-1.489.203-.292.45-.584.673-.848.075-.088.147-.173.213-.253.561-.679.985-1.32.985-2.304 0-2.06-1.637-3.75-4-3.75ZM5.75 12h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1 0-1.5ZM6 15.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 0 1.5h-2.5a.75.75 0 0 1-.75-.75Z\"></path></svg>"
+        .Important => "<svg class=\"octicon octicon-report\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 1.75C0 .784.784 0 1.75 0h12.5C15.216 0 16 .784 16 1.75v9.5A1.75 1.75 0 0 1 14.25 13H8.06l-2.573 2.573A1.458 1.458 0 0 1 3 14.543V13H1.75A1.75 1.75 0 0 1 0 11.25Zm1.75-.25a.25.25 0 0 0-.25.25v9.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h6.5a.25.25 0 0 0 .25-.25v-9.5a.25.25 0 0 0-.25-.25Zm7 2.25v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 9a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z\"></path></svg>"
+        .Warning => "<svg class=\"octicon octicon-alert\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M6.457 1.047c.659-1.234 2.427-1.234 3.086 0l6.082 11.378A1.75 1.75 0 0 1 14.082 15H1.918a1.75 1.75 0 0 1-1.543-2.575Zm1.763.707a.25.25 0 0 0-.44 0L1.698 13.132a.25.25 0 0 0 .22.368h12.164a.25.25 0 0 0 .22-.368Zm.53 3.996v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 11a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z\"></path></svg>"
+        .Caution => "<svg class=\"octicon octicon-stop\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M4.47.22A.749.749 0 0 1 5 0h6c.199 0 .389.079.53.22l4.25 4.25c.141.14.22.331.22.53v6a.749.749 0 0 1-.22.53l-4.25 4.25A.749.749 0 0 1 11 16H5a.749.749 0 0 1-.53-.22L.22 11.53A.749.749 0 0 1 0 11V5c0-.199.079-.389.22-.53Zm.84 1.28L1.5 5.31v5.38l3.81 3.81h5.38l3.81-3.81V5.31L10.69 1.5ZM8 4a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-1.5 0v-3.5A.75.75 0 0 1 8 4Zm0 8a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z\"></path></svg>"
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn match_alert_marker_at(b: [u8], at: u64, limit: u64) -> Option<(AlertKind, u64)> {
+    if limit < at + 6u64 || b[at] != '[' || b[at + 1u64] != '!' {
+        return .None
+    }
+    let c2 = b[at + 2u64]
+    if c2 == 'N' && at + 7u64 <= limit && bytes_match_exact(b, at, "[!NOTE]") {
+        return .Some((AlertKind.Note, 7u64))
+    }
+    if c2 == 'T' && at + 6u64 <= limit && bytes_match_exact(b, at, "[!TIP]") {
+        return .Some((AlertKind.Tip, 6u64))
+    }
+    if c2 == 'I' && at + 12u64 <= limit && bytes_match_exact(b, at, "[!IMPORTANT]") {
+        return .Some((AlertKind.Important, 12u64))
+    }
+    if c2 == 'W' && at + 10u64 <= limit && bytes_match_exact(b, at, "[!WARNING]") {
+        return .Some((AlertKind.Warning, 10u64))
+    }
+    if c2 == 'C' && at + 10u64 <= limit && bytes_match_exact(b, at, "[!CAUTION]") {
+        return .Some((AlertKind.Caution, 10u64))
+    }
+    .None
+}
+
+/// Match strict uppercase GitHub Alert marker `[!NOTE]` / `[!TIP]` / `[!IMPORTANT]` /
+/// `[!WARNING]` / `[!CAUTION]` on the first line of a paragraph (0–3 leading spaces,
+/// only horizontal whitespace after `]`). Returns `(AlertKind, body_start_offset_in_slice)`.
+@overflow(wrap)
+priv fn match_alert_para_prefix(slice: [u8]) -> Option<(AlertKind, u64)> {
+    let n = slice.len()
+    let nl = std.bytes.find_byte(slice, 0u64, n, '\n')
+    let line_end = if nl > 0u64 && slice[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+    let i: u64 = 0u64
+    let spaces: u64 = 0u64
+    while i < line_end && slice[i] == ' ' && spaces < 4u64 {
+        i = i + 1u64
+        spaces = spaces + 1u64
+    }
+    if spaces >= 4u64 {
+        return .None
+    }
+    let .Some((kind, marker_len)) = match_alert_marker_at(slice, i, line_end) else {
+        return .None
+    }
+    for k in (i + marker_len)..line_end {
+        if !ascii_is_hws(slice[k]) {
+            return .None
+        }
+    }
+    let rest_start = if nl < n { nl + 1u64 } else { n }
+    .Some((kind, rest_start))
+}
+
+/// Match `<blockquote>\n<p>[!TYPE]` followed by `\n`, `<br>`, `<br />`, or `</p>` (with non-empty body).
+/// Returns `(AlertKind, next_html_offset, reopen_p)`.
+@overflow(wrap)
+priv fn match_html_alert_start(hb: [u8], pos: u64) -> Option<(AlertKind, u64, bool)> {
+    let prefix: [u8] = "<blockquote>\n<p>[!"
+    if !bytes_match_exact(hb, pos, prefix) { return .None }
+    let m0 = pos + 16u64 // points at '['
+    let .Some((kind, mlen)) = match_alert_marker_at(hb, m0, hb.len()) else {
+        return .None
+    }
+
+    let after = m0 + mlen
+    while after < hb.len() && ascii_is_hws(hb[after]) {
+        after = after + 1u64
+    }
+    if after < hb.len() && hb[after] == '\n' {
+        return .Some((kind, after + 1u64, true))
+    }
+    if bytes_match_exact(hb, after, "<br>") {
+        let p = after + 4u64
+        if p < hb.len() && hb[p] == '\n' { p = p + 1u64 }
+        return .Some((kind, p, true))
+    }
+    if bytes_match_exact(hb, after, "<br />") {
+        let p = after + 6u64
+        if p < hb.len() && hb[p] == '\n' { p = p + 1u64 }
+        return .Some((kind, p, true))
+    }
+    if bytes_match_exact(hb, after, "</p>") {
+        let p = after + 4u64
+        if p < hb.len() && hb[p] == '\n' { p = p + 1u64 }
+        // Reject empty body `<blockquote>\n<p>[!NOTE]</p>\n</blockquote>`
+        if bytes_match_exact(hb, p, "</blockquote>") {
+            return .None
+        }
+        return .Some((kind, p, false))
+    }
+    .None
+}
+
+/// Strip one leading `>` + optional space from each line of a top-level alert blockquote
+/// and drop the `[!TYPE]` marker line to produce clean inner Markdown for `md.to_ansi`.
+@overflow(wrap)
+priv fn extract_alert_inner_markdown(src: [u8], lo: u64, hi: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    let pos = lo
+    let dropped_marker = false
+    while pos < hi {
+        let (le, nxt) = ext_scan_line(src, pos)
+        let i = pos
+        let sp: u64 = 0u64
+        while i < le && src[i] == ' ' && sp < 3u64 { i = i + 1u64; sp = sp + 1u64 }
+        if i < le && src[i] == '>' {
+            i = i + 1u64
+            if i < le && src[i] == ' ' { i = i + 1u64 }
+        }
+        if !dropped_marker {
+            dropped_marker = true
+            pos = nxt
+            continue
+        }
+        out.push_bytes(src[i..le])
+        out.push_byte('\n')
+        pos = nxt
+    }
+    out.into_str_lossy()
+}

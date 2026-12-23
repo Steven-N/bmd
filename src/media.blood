@@ -15,11 +15,13 @@ pub enum MediaAsset {
 pub enum MermaidAsset {
     Ready { scene: MmdScene }
     Failed { title: str, message: str, preview: str, is_error: bool }
+    Pending
 }
 
 pub enum MathAsset {
     Ready { boxed: math.tex.MathBox }
-    Failed { message: str }
+    Failed { title: str, message: str, preview: str }
+    Pending
 }
 
 /// Lay out a Mermaid diagram into an `MmdScene` for native Z-ordered GPU vector & text rendering.
@@ -32,26 +34,15 @@ pub fn mermaid_to_svg(source: str, dark: bool) -> Result<str, str> {
     match layout_mermaid_scene(source, dark, 780.0) {
         .Ready { scene } => .Ok(mmd_scene_to_svg(scene, dark))
         .Failed { message, .. } => .Err(move message)
+        .Pending => .Err("mermaid layout pending")
     }
 }
 
-/// Lay out a LaTeX math expression into a `math.tex.MathBox` using deterministic `FallbackMetrics`.
-pub fn layout_math_block(source: str, font_size: f32) -> MathAsset {
-    let opts = math.tex.LayoutOptions.display(font_size)
-    try {
-        let boxed = math.tex.typeset(source, opts)?
-        .Ready { boxed: move boxed }
-    } catch {
-        math.tex.Error.Parse { .. } => .Failed { message: "LaTeX parse error" }
-        math.tex.Error.Layout { .. } => .Failed { message: "LaTeX layout error" }
-    }
-}
-
-fn is_remote_url(dest: str) -> bool {
+priv fn is_remote_url(dest: str) -> bool {
     dest.starts_with("http://") || dest.starts_with("https://") || dest.starts_with("data:")
 }
 
-fn ends_with_ci_svg(path: str) -> bool {
+priv fn ends_with_ci_svg(path: str) -> bool {
     path.ends_with(".svg") || path.ends_with(".SVG")
 }
 
@@ -76,7 +67,7 @@ pub fn load_local_image(base_dir: str, dest: str, dark: bool) -> Result<RasterIm
         let bg = if dark {
             svg.Rgba8 { r: 22u8, g: 27u8, b: 34u8, a: 255u8 }
         } else {
-            svg.Rgba8 { r: 248u8, g: 250u8, b: 252u8, a: 255u8 }
+            svg.Rgba8 { r: 246u8, g: 248u8, b: 250u8, a: 255u8 }
         }
         let surface = try {
             svg.render_with_background(raw.view_of(), 0u64, 0u64, bg)?

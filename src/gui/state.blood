@@ -1,0 +1,979 @@
+namespace bmd
+
+// ============================================================================
+// Viewer State, Lazy Asset Materialization, Chunk Index & Message Handling
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum SidebarTab {
+    Files
+    Outline
+}
+
+@derive(Copy, Eq)
+pub enum CopyTarget {
+    Frontmatter
+    Code { top_block: u64, code_index: u64 }
+    Math { top_block: u64, index: u64 }
+    Mermaid { top_block: u64, index: u64 }
+}
+
+@derive(Eq)
+pub enum GuiMsg {
+    ToggleTheme
+    ToggleSidebar
+    SelectTab { tab: SidebarTab }
+    FilterChanged { query: str }
+    OpenFile { path: str }
+    OpenFileIndex { file_index: u64 }
+    ScrollToBlock { block_index: u64 }
+    ToggleTask { block_index: u64 }
+    CopyBlock { target: CopyTarget }
+    ClearCopied
+    NavigateBack
+    ReloadNow
+    WatchTick
+    DiscoverFiles
+    Quit
+}
+
+@derive(Copy, Eq)
+pub struct ViewerOptions {
+    pub dark: bool = true
+    pub watch_enabled: bool = true
+    pub defer_file_scan: bool = false
+}
+
+/// Contiguous slice of top-level `doc.blocks` sharing one `View.memo_prefixed` entry.
+/// Tables and interactive cards (Code, Mermaid, Math, Alert, Footnotes) are isolated into
+/// their own single-block chunks so `Grid` tracks never disable `MemoLayout` for prose chunks,
+/// and Copy clicks only rebuild a single card.
+@derive(Copy)
+pub struct DocChunk {
+    pub start: u64
+    pub end: u64
+    pub is_table: bool
+}
+
+pub struct ViewerState {
+    pub title: str
+    pub current_path: str
+    pub base_dir: str
+    pub source: str
+    pub doc: Document
+    pub dark: bool
+    pub watch_enabled: bool
+    pub stamp: Option<FileStamp>
+    pub reload_count: u64
+    pub doc_rev: u64
+    pub sidebar_rev: u64
+    pub outline_base_rev: u64
+    pub fm_rev: u64
+    pub doc_chunks: Vec<DocChunk>
+    pub block_to_chunk: Vec<u64>
+    pub chunk_revs: Vec<u64>
+    pub block_heights: ui.engine.Fenwick
+    pub fm_stride: f32
+    pub vis_chunk_first: u64
+    pub vis_chunk_end: u64
+    pub last_view_h: f32
+    pub last_reconciled_frame: u64
+    pub pending_anchor_check: bool
+    pub cached_scroll_node: u64
+    pub cached_col_node: u64
+    pub status_note: str
+    pub show_sidebar: bool
+    pub sidebar_tab: SidebarTab
+    pub files: Vec<DocFile>
+    pub files_pending: bool
+    pub filter_query: str
+    pub filtered_files: Vec<u64>
+    pub history: Vec<str>
+    pub active_heading_block: Option<u64>
+    pub pending_scroll_block: Option<u64>
+    pub scroll_to_top: bool
+    pub last_scroll_y: f32
+    pub suppress_spy_once: bool
+    pub sync_outline_scroll: bool
+    pub mermaid_assets: Vec<MermaidAsset>
+    pub image_assets: Vec<MediaAsset>
+    pub math_assets: Vec<MathAsset>
+    pub math_glyphs: Vec<Option<PrebakedMathGlyphs>>
+    pub inline_math_assets: Vec<MathAsset>
+    pub inline_math_glyphs: Vec<Option<PrebakedMathGlyphs>>
+    pub code_highlights: Vec<Option<FlatCodeHighlight>>
+    pub images_dirty: bool
+    pub copied_target: Option<CopyTarget>
+    pub last_copied_text: str
+    pub pending_clipboard: Option<str>
+}
+
+priv fn doc_has_responsive_blocks(doc: Document) -> bool {
+    !doc.inline_math.is_empty()
+        || doc.math_count > 0u64
+        || doc.code_count > 0u64
+        || doc.mermaid_count > 0u64
+        || doc.image_count > 0u64
+        || !(doc.frontmatter is .None)
+        || !(doc.footnote_section_block is .None)
+}
+
+priv fn first_heading_block(doc: Document) -> Option<u64> {
+    if !doc.headings.is_empty() {
+        Option<u64>.Some(doc.headings[0u64].block_index)
+    } else {
+        Option<u64>.None
+    }
+}
+
+// --- Fast Block Height Estimator & Chunk Partitioner ---
+
+@overflow(wrap)
+priv fn count_lines_fast(raw: str) -> u64 {
+    let b: [u8] = raw
+    let n = b.len()
+    if n == 0u64 { return 1u64 }
+    let lines: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(b, pos, n, '\n')
+        lines = lines + 1u64
+        pos = if nl < n { nl + 1u64 } else { n }
+    }
+    if lines == 0u64 { 1u64 } else { lines }
+}
+
+priv fn estimate_fm_stride(fm_opt: Option<Frontmatter>) -> f32 {
+    match fm_opt {
+        .Some(fm) => {
+            if fm.entries.is_empty() {
+                0.0
+            } else {
+                44.0 + (fm.entries.len().to_f64() * 26.0).to_f32() + DOC_BLOCK_GAP
+            }
+        }
+        .None => 0.0
+    }
+}
+
+priv fn estimate_block_height_inner(blk: DocBlock) -> f32 {
+    match blk {
+        .Heading { level, text, .. } => {
+            let pt = heading_inline_font_size(level)
+            let lines = (text.len + 45u64) / 46u64
+            let n_lines = if lines == 0u64 { 1u64 } else { lines }
+            let pad: f32 = if level <= 2u64 { 27.0 } else { 14.0 }
+            (n_lines.to_f64() * pt.to_f64() * 1.35).to_f32() + pad
+        }
+        .Paragraph { text, quote_depth, links, footnote_refs, .. } => {
+            let cpl: u64 = if quote_depth > 0u64 { 76u64 } else { 88u64 }
+            let lines = (text.len + cpl - 1u64) / cpl
+            let n_lines = if lines == 0u64 { 1u64 } else { lines }
+            let extra: f32 = (if quote_depth > 0u64 { 22.0 } else { 8.0 })
+                + (if !links.is_empty() { 26.0 } else { 0.0 })
+                + (if !footnote_refs.is_empty() { 24.0 } else { 0.0 })
+            (n_lines.to_f64() * 21.0).to_f32() + extra
+        }
+        .ListItem { text, links, footnote_refs, .. } => {
+            let lines = (text.len + 78u64) / 79u64
+            let n_lines = if lines == 0u64 { 1u64 } else { lines }
+            let extra: f32 = 6.0
+                + (if !links.is_empty() { 26.0 } else { 0.0 })
+                + (if !footnote_refs.is_empty() { 24.0 } else { 0.0 })
+            (n_lines.to_f64() * 21.0).to_f32() + extra
+        }
+        .Code { raw, .. } => {
+            let nl_lines = count_lines_fast(raw)
+            let wrap_est = (raw.len + 90u64) / 91u64
+            let vis = if wrap_est > nl_lines { wrap_est } else { nl_lines }
+            58.0 + (vis.to_f64() * 19.0).to_f32()
+        }
+        .Mermaid { source, .. } => {
+            let ml = count_lines_fast(source)
+            let h = 140.0 + (ml.to_f64() * 14.0).to_f32()
+            if h > 580.0 { 580.0 } else { h }
+        }
+        .Math { .. } => 104.0
+        .Image { .. } => 260.0
+        .Table { rows, .. } => 38.0 + (rows.len().to_f64() * 32.0).to_f32()
+        .Alert { blocks: inner, .. } => {
+            let h: f32 = 48.0
+            for i in 0u64..inner.len() {
+                h = h + estimate_block_height_inner(inner[i]) + 6.0
+            }
+            h
+        }
+        .Footnotes { items } => 52.0 + (items.len().to_f64() * 44.0).to_f32()
+        .Rule => 1.0
+    }
+}
+
+@inline
+priv fn estimate_block_stride(blk: DocBlock) -> f32 {
+    estimate_block_height_inner(blk) + DOC_BLOCK_GAP
+}
+
+@inline
+priv fn is_isolated_chunk_block(blk: DocBlock) -> bool {
+    blk is .Table { .. }
+        | .Code { .. }
+        | .Mermaid { .. }
+        | .Math { .. }
+        | .Alert { .. }
+        | .Footnotes { .. }
+}
+
+priv fn build_doc_chunks(blocks: [DocBlock]) -> (Vec<DocChunk>, Vec<u64>, Vec<u64>) {
+    let n = blocks.len()
+    let chunks = Vec.with_capacity<DocChunk>(n / 3u64 + 4u64)
+    let block_to_chunk = Vec.filled<u64>(n, 0u64)
+    let bi: u64 = 0u64
+    while bi < n {
+        let blk = blocks[bi]
+        if is_isolated_chunk_block(blk) {
+            let cid = chunks.len()
+            chunks.push(DocChunk { start: bi, end: bi + 1u64, is_table: blk is .Table { .. } })
+            block_to_chunk[bi] = cid
+            bi = bi + 1u64
+        } else {
+            let start = bi
+            let cid = chunks.len()
+            let count: u64 = 0u64
+            while bi < n && count < PROSE_CHUNK_MAX && !is_isolated_chunk_block(blocks[bi]) {
+                block_to_chunk[bi] = cid
+                bi = bi + 1u64
+                count = count + 1u64
+            }
+            chunks.push(DocChunk { start, end: bi, is_table: false })
+        }
+    }
+    let chunk_revs = Vec.filled<u64>(chunks.len(), 0u64)
+    (move chunks, move block_to_chunk, move chunk_revs)
+}
+
+// --- Lazy On-Demand Asset Materialization & Theme Recoloring ---
+
+priv fn materialize_inline_runs_assets(
+    runs: [InlineRun],
+    doc_inline_math: [InlineMathSpec],
+    mut inline_math_assets: Vec<MathAsset>,
+    mut inline_math_glyphs: Vec<Option<PrebakedMathGlyphs>>,
+) {
+    for ri in 0u64..runs.len() {
+        if runs[ri].math_index is .Some(mid) {
+            if mid < inline_math_assets.len() && mid < doc_inline_math.len() && (inline_math_assets[mid] is .Pending) {
+                let spec = doc_inline_math[mid]
+                let asset = if spec.display {
+                    layout_math_block(spec.source, spec.font_size)
+                } else {
+                    layout_math_inline(spec.source, spec.font_size)
+                }
+                if asset is .Ready { boxed } {
+                    if mid < inline_math_glyphs.len() {
+                        inline_math_glyphs[mid] = .Some(prebake_math_glyphs(boxed))
+                    }
+                }
+                inline_math_assets[mid] = move asset
+            }
+        }
+    }
+}
+
+priv fn materialize_blocks_assets(
+    blocks: [DocBlock],
+    dark: bool,
+    doc_inline_math: [InlineMathSpec],
+    mut mermaid_assets: Vec<MermaidAsset>,
+    mut math_assets: Vec<MathAsset>,
+    mut math_glyphs: Vec<Option<PrebakedMathGlyphs>>,
+    mut inline_math_assets: Vec<MathAsset>,
+    mut inline_math_glyphs: Vec<Option<PrebakedMathGlyphs>>,
+    mut code_highlights: Vec<Option<FlatCodeHighlight>>,
+) {
+    for bi in 0u64..blocks.len() {
+        match blocks[bi] {
+            .Mermaid { index, source } => {
+                if index < mermaid_assets.len() && (mermaid_assets[index] is .Pending) {
+                    mermaid_assets[index] = layout_mermaid_block(source, dark, MERMAID_DEFAULT_MAX_W)
+                }
+            }
+            .Math { index, source } => {
+                if index < math_assets.len() && (math_assets[index] is .Pending) {
+                    let asset = layout_math_block(source, 20.0)
+                    if asset is .Ready { boxed } {
+                        if index < math_glyphs.len() {
+                            math_glyphs[index] = .Some(prebake_math_glyphs(boxed))
+                        }
+                    }
+                    math_assets[index] = move asset
+                }
+            }
+            .Code { index, lang, raw, lines } => {
+                if lines.is_empty() && index < code_highlights.len() && (code_highlights[index] is .None) {
+                    code_highlights[index] = .Some(lex_code_block_flat(lang, raw))
+                }
+            }
+            .Heading { runs, .. } | .Paragraph { runs, .. } | .ListItem { runs, .. } => {
+                if !runs.is_empty() {
+                    materialize_inline_runs_assets(
+                        runs.view_of(),
+                        doc_inline_math,
+                        mut inline_math_assets,
+                        mut inline_math_glyphs,
+                    )
+                }
+            }
+            .Alert { blocks: inner, .. } => {
+                materialize_blocks_assets(
+                    inner.view_of(),
+                    dark,
+                    doc_inline_math,
+                    mut mermaid_assets,
+                    mut math_assets,
+                    mut math_glyphs,
+                    mut inline_math_assets,
+                    mut inline_math_glyphs,
+                    mut code_highlights,
+                )
+            }
+            .Footnotes { items } => {
+                for fi in 0u64..items.len() {
+                    materialize_blocks_assets(
+                        items[fi].blocks.view_of(),
+                        dark,
+                        doc_inline_math,
+                        mut mermaid_assets,
+                        mut math_assets,
+                        mut math_glyphs,
+                        mut inline_math_assets,
+                        mut inline_math_glyphs,
+                        mut code_highlights,
+                    )
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Lazily materialize Mermaid diagrams, display/inline LaTeX + prebaked glyphs, and flat CSR
+/// syntax highlights for top-level blocks in `[first_blk..end_blk)`.
+pub fn ensure_block_assets(mut s: ViewerState, first_blk: u64, end_blk: u64) {
+    let n = s.doc.blocks.len()
+    if n == 0u64 || first_blk >= n { return }
+    let hi = if end_blk > n { n } else { end_blk }
+    if first_blk >= hi { return }
+    materialize_blocks_assets(
+        s.doc.blocks.view_of()[first_blk..hi],
+        s.dark,
+        s.doc.inline_math.view_of(),
+        mut s.mermaid_assets,
+        mut s.math_assets,
+        mut s.math_glyphs,
+        mut s.inline_math_assets,
+        mut s.inline_math_glyphs,
+        mut s.code_highlights,
+    )
+}
+
+/// Re-tint all already-materialized Mermaid scenes in O(primitives) without re-parsing or re-layout.
+priv fn recolor_ready_mermaid_assets(mut assets: Vec<MermaidAsset>, dark: bool) {
+    for i in 0u64..assets.len() {
+        if assets[i] is .Ready { .. } {
+            let old = try {
+                std.Vec.replace(mut assets, i, MermaidAsset.Pending)?
+            } catch {
+                std.NotFound { .. } => continue
+            }
+            if move old is .Ready { scene } {
+                recolor_mermaid_scene(mut scene, dark)
+                let _ = try {
+                    std.Vec.replace(mut assets, i, MermaidAsset.Ready { scene: move scene })?
+                } catch {
+                    std.NotFound { .. } => MermaidAsset.Pending
+                }
+            }
+        }
+    }
+}
+
+/// Compute chunk window covering `[y0..y1]` in document content space and lazily materialize its assets.
+priv fn select_virtual_window(mut s: ViewerState, y0: f32, y1: f32) -> bool {
+    let nc = s.doc_chunks.len()
+    let nb = s.doc.blocks.len()
+    if nc == 0u64 || nb == 0u64 {
+        let changed = s.vis_chunk_first != 0u64 || s.vis_chunk_end != 0u64
+        s.vis_chunk_first = 0u64
+        s.vis_chunk_end = 0u64
+        return changed
+    }
+    let blocks_origin = DOC_PAD_X + s.fm_stride
+    let b_y0 = if y0 > blocks_origin { y0 - blocks_origin } else { 0.0 }
+    let b_y1 = if y1 > blocks_origin { y1 - blocks_origin } else { 0.0 }
+    let first_blk = s.block_heights.seek(ui.engine.height_units(b_y0)).row
+    let last_blk = s.block_heights.seek(ui.engine.height_units(b_y1)).row
+    let next_c0 = if first_blk < s.block_to_chunk.len() { s.block_to_chunk[first_blk] } else { 0u64 }
+    let next_c1_raw = if last_blk < s.block_to_chunk.len() { s.block_to_chunk[last_blk] + 1u64 } else { nc }
+    let next_c1 = if next_c1_raw > nc { nc } else if next_c1_raw <= next_c0 { next_c0 + 1u64 } else { next_c1_raw }
+
+    let prev_c0 = s.vis_chunk_first
+    let prev_c1 = s.vis_chunk_end
+    let prev_first_blk: u64 = if prev_c0 < prev_c1 && prev_c0 < nc { s.doc_chunks[prev_c0].start } else { 0u64 }
+    let changed = next_c0 != prev_c0 || next_c1 != prev_c1
+    let revealed_above = prev_c0 > 0u64 && next_c0 < prev_c0
+    if revealed_above {
+        s.pending_anchor_check = true
+    }
+    s.vis_chunk_first = next_c0
+    s.vis_chunk_end = next_c1
+    let mat_first = s.doc_chunks[next_c0].start
+    let mat_end = s.doc_chunks[next_c1 - 1u64].end
+    ensure_block_assets(mut s, mat_first, mat_end)
+    // Refine Fenwick height estimates from newly materialized Mermaid/Math geometries immediately
+    // for blocks at or below the previous realized top (blocks newly revealed above keep their old
+    // estimate until `reconcile_realized_heights` compensates scroll_y for the exact laid-out delta).
+    let refine_start = if revealed_above && prev_first_blk > mat_first { prev_first_blk } else { mat_first }
+    for bi in refine_start..mat_end {
+        match s.doc.blocks[bi] {
+            .Mermaid { index, .. } => {
+                if index < s.mermaid_assets.len() {
+                    if s.mermaid_assets[index] is .Ready { scene } {
+                        let raw_w = if scene.width > 1.0 { scene.width } else { 200.0 }
+                        let raw_h = if scene.height > 1.0 { scene.height } else { 120.0 }
+                        let sc = if raw_w > MERMAID_DEFAULT_MAX_W { MERMAID_DEFAULT_MAX_W / raw_w } else { 1.0 }
+                        let est = raw_h * sc + 62.0 + DOC_BLOCK_GAP
+                        let _ = s.block_heights.set(bi, ui.engine.height_units(est))
+                    }
+                }
+            }
+            .Math { index, .. } => {
+                if index < s.math_assets.len() {
+                    if s.math_assets[index] is .Ready { boxed } {
+                        let est = boxed.height + boxed.depth + 74.0 + DOC_BLOCK_GAP
+                        let _ = s.block_heights.set(bi, ui.engine.height_units(est))
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    changed
+}
+
+/// Ensure block `bi` and its surrounding overscan window are realized and materialized.
+priv fn center_virtual_window_on_block(mut s: ViewerState, bi: u64, scroll_y: f32, view_h: f32) -> bool {
+    let y0 = if scroll_y > OVERSCAN_ABOVE { scroll_y - OVERSCAN_ABOVE } else { 0.0 }
+    let y1 = scroll_y + view_h + OVERSCAN_BELOW
+    let changed = select_virtual_window(mut s, y0, y1)
+    if bi < s.block_to_chunk.len() {
+        let target_c = s.block_to_chunk[bi]
+        if target_c < s.vis_chunk_first {
+            s.vis_chunk_first = target_c
+            changed = true
+        }
+        if target_c + 1u64 > s.vis_chunk_end {
+            s.vis_chunk_end = target_c + 1u64
+            changed = true
+        }
+        let mat_first = s.doc_chunks[s.vis_chunk_first].start
+        let mat_end = s.doc_chunks[s.vis_chunk_end - 1u64].end
+        ensure_block_assets(mut s, mat_first, mat_end)
+    }
+    changed
+}
+
+priv fn ViewerState.load_document(mut s: ViewerState, move source: str, reset_scroll: bool) {
+    s.source = move source
+    s.doc = parse_document_lazy(s.source)
+
+    let m_assets = Vec.with_capacity<MathAsset>(s.doc.math_count)
+    let m_glyphs = Vec.with_capacity<Option<PrebakedMathGlyphs>>(s.doc.math_count)
+    for _ in 0u64..s.doc.math_count {
+        m_assets.push(MathAsset.Pending)
+        m_glyphs.push(.None)
+    }
+    s.math_assets = move m_assets
+    s.math_glyphs = move m_glyphs
+
+    let n_im = s.doc.inline_math.len()
+    let im_assets = Vec.with_capacity<MathAsset>(n_im)
+    let im_glyphs = Vec.with_capacity<Option<PrebakedMathGlyphs>>(n_im)
+    for _ in 0u64..n_im {
+        im_assets.push(MathAsset.Pending)
+        im_glyphs.push(.None)
+    }
+    s.inline_math_assets = move im_assets
+    s.inline_math_glyphs = move im_glyphs
+
+    let mmd_assets = Vec.with_capacity<MermaidAsset>(s.doc.mermaid_count)
+    for _ in 0u64..s.doc.mermaid_count {
+        mmd_assets.push(MermaidAsset.Pending)
+    }
+    s.mermaid_assets = move mmd_assets
+
+    let code_hl = Vec.with_capacity<Option<FlatCodeHighlight>>(s.doc.code_count)
+    for _ in 0u64..s.doc.code_count {
+        code_hl.push(.None)
+    }
+    s.code_highlights = move code_hl
+
+    let (chunks, b2c, crevs) = build_doc_chunks(s.doc.blocks.view_of())
+    s.doc_chunks = move chunks
+    s.block_to_chunk = move b2c
+    s.chunk_revs = move crevs
+    s.fm_rev = 0u64
+    s.fm_stride = estimate_fm_stride(s.doc.frontmatter)
+
+    let nb = s.doc.blocks.len()
+    let est_h = Vec.with_capacity<i64>(nb)
+    for bi in 0u64..nb {
+        est_h.push(ui.engine.height_units(estimate_block_stride(s.doc.blocks[bi])))
+    }
+    s.block_heights = ui.engine.Fenwick.from(nb, 0u64, est_h)
+    s.vis_chunk_first = 0u64
+    s.vis_chunk_end = 0u64
+    s.last_reconciled_frame = 0u64
+    s.pending_anchor_check = false
+    s.cached_scroll_node = 0u64
+    s.cached_col_node = 0u64
+
+    s.doc_rev = s.doc_rev + 1u64
+    s.sidebar_rev = s.sidebar_rev + 1u64
+    s.outline_base_rev = s.outline_base_rev + 1u64
+    s.images_dirty = s.doc.image_count > 0u64
+    s.copied_target = .None
+    s.status_note = ""
+    if reset_scroll {
+        s.reload_count = 1u64
+        s.scroll_to_top = true
+        s.pending_scroll_block = .None
+        s.last_scroll_y = -1.0
+        s.suppress_spy_once = false
+        s.sync_outline_scroll = false
+        s.active_heading_block = first_heading_block(s.doc)
+        let _ = select_virtual_window(mut s, 0.0, s.last_view_h + OVERSCAN_BELOW)
+    } else {
+        s.reload_count = s.reload_count + 1u64
+        let anchor_y = if s.last_scroll_y > 0.0 { s.last_scroll_y } else { 0.0 }
+        let y0 = if anchor_y > OVERSCAN_ABOVE { anchor_y - OVERSCAN_ABOVE } else { 0.0 }
+        let _ = select_virtual_window(mut s, y0, anchor_y + s.last_view_h + OVERSCAN_BELOW)
+    }
+}
+
+pub fn ViewerState.from_source(
+    move title: str,
+    move current_path: str,
+    move source: str,
+    opts: ViewerOptions,
+    stamp: Option<FileStamp>,
+    move files: Vec<DocFile>,
+) -> ViewerState {
+    let filtered = filter_file_indices(files.view_of(), "")
+    let has_files = files.len() > 1u64
+    let base_dir = parent_dir_or_dot(current_path)
+    let empty_doc = Document {
+        blocks: Vec.new<DocBlock>()
+        headings: Vec.new<HeadingEntry>()
+        frontmatter: .None
+        inline_math: Vec.new<InlineMathSpec>()
+        footnote_section_block: .None
+        mermaid_count: 0u64
+        math_count: 0u64
+        image_count: 0u64
+        code_count: 0u64
+    }
+    let state = ViewerState {
+        title: move title
+        current_path: move current_path
+        base_dir: move base_dir
+        source: ""
+        doc: move empty_doc
+        dark: opts.dark
+        watch_enabled: opts.watch_enabled
+        stamp
+        reload_count: 0u64
+        doc_rev: 0u64
+        sidebar_rev: 0u64
+        outline_base_rev: 0u64
+        fm_rev: 0u64
+        doc_chunks: Vec.new<DocChunk>()
+        block_to_chunk: Vec.new<u64>()
+        chunk_revs: Vec.new<u64>()
+        block_heights: ui.engine.Fenwick.from(0u64, 0u64, Vec.new<i64>())
+        fm_stride: 0.0
+        vis_chunk_first: 0u64
+        vis_chunk_end: 0u64
+        last_view_h: INITIAL_VIEW_H
+        last_reconciled_frame: 0u64
+        pending_anchor_check: false
+        cached_scroll_node: 0u64
+        cached_col_node: 0u64
+        status_note: ""
+        show_sidebar: has_files
+        sidebar_tab: if has_files { SidebarTab.Files } else { SidebarTab.Outline }
+        files: move files
+        files_pending: opts.defer_file_scan
+        filter_query: ""
+        filtered_files: move filtered
+        history: Vec.new<str>()
+        active_heading_block: .None
+        pending_scroll_block: .None
+        scroll_to_top: false
+        last_scroll_y: -1.0
+        suppress_spy_once: false
+        sync_outline_scroll: false
+        mermaid_assets: Vec.new<MermaidAsset>()
+        image_assets: Vec.new<MediaAsset>()
+        math_assets: Vec.new<MathAsset>()
+        math_glyphs: Vec.new<Option<PrebakedMathGlyphs>>()
+        inline_math_assets: Vec.new<MathAsset>()
+        inline_math_glyphs: Vec.new<Option<PrebakedMathGlyphs>>()
+        code_highlights: Vec.new<Option<FlatCodeHighlight>>()
+        images_dirty: false
+        copied_target: .None
+        last_copied_text: ""
+        pending_clipboard: .None
+    }
+    state.load_document(move source, true)
+    state.scroll_to_top = false
+    state.show_sidebar = has_files || state.doc.headings.len() > 1u64
+    if state.doc.image_count > 0u64 {
+        let pending_imgs = Vec.with_capacity<MediaAsset>(state.doc.image_count)
+        for _ in 0u64..state.doc.image_count {
+            pending_imgs.push(.Pending)
+        }
+        state.image_assets = move pending_imgs
+    }
+    state
+}
+
+priv fn release_uploaded_assets(mut assets: Vec<MediaAsset>, mut sh: ui.Window) needs { ui.WindowHost } {
+    for item in assets {
+        if item is .Ready { image_id, .. } {
+            if !image_id.is_none() {
+                sh.release_image(image_id)
+            }
+        }
+    }
+    assets.clear()
+}
+
+priv fn upload_images_from(
+    blocks: [DocBlock],
+    base_dir: str,
+    dark: bool,
+    mut out: Vec<MediaAsset>,
+    mut sh: ui.Window,
+) needs { ui.WindowHost, std.sys.Fs } {
+    for bi in 0u64..blocks.len() {
+        match blocks[bi] {
+            .Image { dest, .. } => {
+                match load_local_image(base_dir, dest, dark) {
+                    .Ok(img) => {
+                        let id = sh.upload_image(img.pixels.view_of(), img.width, img.height)
+                        out.push(.Ready { width: img.width, height: img.height, image_id: id })
+                    }
+                    .Err(msg) => {
+                        out.push(.Failed { message: move msg })
+                    }
+                }
+            }
+            .Alert { blocks: inner, .. } => upload_images_from(inner.view_of(), base_dir, dark, mut out, mut sh)
+            .Footnotes { items } => {
+                for fi in 0u64..items.len() {
+                    upload_images_from(items[fi].blocks.view_of(), base_dir, dark, mut out, mut sh)
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Upload local embedded images (`![alt](./img.png)`) to the window's GPU texture cache.
+/// Mermaid diagrams render natively as GPU vectors + CoreText glyphs without texture uploads.
+pub fn sync_gpu_media(mut s: ViewerState, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Fs } {
+    if !s.images_dirty { return }
+    release_uploaded_assets(mut s.image_assets, mut sh)
+    upload_images_from(s.doc.blocks.view_of(), s.base_dir, s.dark, mut s.image_assets, mut sh)
+    s.images_dirty = false
+    s.doc_rev = s.doc_rev + 1u64
+}
+
+priv fn reload_current_file(mut s: ViewerState) needs { std.sys.Fs } {
+    if s.current_path.is_empty() { return }
+    let next_text = try {
+        std.sys.Fs.read_text(s.current_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            s.status_note = "Read error"
+            return
+        }
+        std.Malformed { .. } => {
+            s.status_note = "Invalid UTF-8"
+            return
+        }
+    }
+    s.stamp = file_stamp(s.current_path)
+    s.load_document(move next_text, false)
+}
+
+priv fn open_path_in_viewer(mut s: ViewerState, path: str, record_history: bool) needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            s.status_note = "Cannot open ${file_basename(path)}"
+            return
+        }
+        std.Malformed { .. } => {
+            s.status_note = "Invalid UTF-8: ${file_basename(path)}"
+            return
+        }
+    }
+    if record_history && !s.current_path.is_empty() && s.current_path != path {
+        s.history.push(s.current_path.clone())
+    }
+    s.current_path = path.clone()
+    s.base_dir = parent_dir_or_dot(path)
+    s.title = file_basename(path)
+    s.stamp = file_stamp(path)
+    s.load_document(move text, true)
+}
+
+priv fn bump_block_chunk_rev(mut s: ViewerState, block_index: u64) {
+    if block_index < s.block_to_chunk.len() {
+        let ci = s.block_to_chunk[block_index]
+        if ci < s.chunk_revs.len() {
+            s.chunk_revs[ci] = s.chunk_revs[ci] + 1u64
+        }
+    }
+}
+
+priv fn bump_copy_target_rev(mut s: ViewerState, target: CopyTarget) {
+    match target {
+        .Frontmatter => {
+            s.fm_rev = s.fm_rev + 1u64
+        }
+        .Code { top_block, .. } | .Math { top_block, .. } | .Mermaid { top_block, .. } => {
+            bump_block_chunk_rev(mut s, top_block)
+        }
+    }
+}
+
+priv fn find_copy_text_in_blocks(blocks: [DocBlock], target: CopyTarget) -> Option<str> {
+    for bi in 0u64..blocks.len() {
+        match blocks[bi] {
+            .Code { index, raw, .. } => {
+                if target is .Code { code_index, .. } && index == code_index {
+                    return .Some(raw.clone())
+                }
+            }
+            .Math { index, source } => {
+                if target is .Math { index: want, .. } && index == want {
+                    return .Some(source.clone())
+                }
+            }
+            .Mermaid { index, source } => {
+                if target is .Mermaid { index: want, .. } && index == want {
+                    return .Some(source.clone())
+                }
+            }
+            .Alert { blocks: inner, .. } => {
+                if find_copy_text_in_blocks(inner.view_of(), target) is .Some(found) {
+                    return .Some(move found)
+                }
+            }
+            .Footnotes { items } => {
+                for fi in 0u64..items.len() {
+                    if find_copy_text_in_blocks(items[fi].blocks.view_of(), target) is .Some(found) {
+                        return .Some(move found)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn lookup_copy_target_text(doc: Document, target: CopyTarget) -> Option<str> {
+    match target {
+        .Frontmatter => {
+            match doc.frontmatter {
+                .Some(fm) => .Some(fm.raw.clone())
+                .None => .None
+            }
+        }
+        .Code { top_block, .. } | .Math { top_block, .. } | .Mermaid { top_block, .. } => {
+            if top_block < doc.blocks.len() {
+                find_copy_text_in_blocks(doc.blocks.view_of()[top_block..(top_block + 1u64)], target)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn toggle_task_in_viewer(mut s: ViewerState, block_index: u64) needs { std.sys.Fs } {
+    if block_index >= s.doc.blocks.len() { return }
+    let mut_next = Option<md.TaskState>.None
+    let cb_byte = Option<u64>.None
+    if s.doc.blocks[block_index] is .ListItem { task, checkbox_byte, .. } {
+        match task {
+            .Checked => {
+                mut_next = .Some(.Unchecked)
+                cb_byte = checkbox_byte
+            }
+            .Unchecked => {
+                mut_next = .Some(.Checked)
+                cb_byte = checkbox_byte
+            }
+            .None => return
+        }
+    }
+    let .Some(next_task) = mut_next else { return }
+    if s.doc.blocks[block_index] is .ListItem { .. } {
+        let old = try {
+            std.Vec.replace(mut s.doc.blocks, block_index, DocBlock.Rule)?
+        } catch {
+            std.NotFound { .. } => return
+        }
+        if move old is .ListItem { depth, ordered, ordinal, checkbox_byte, text, runs, links, footnote_refs, .. } {
+            let _ = try {
+                std.Vec.replace(mut s.doc.blocks, block_index, DocBlock.ListItem {
+                    depth
+                    ordered
+                    ordinal
+                    task: next_task
+                    checkbox_byte
+                    text: move text
+                    runs: move runs
+                    links: move links
+                    footnote_refs: move footnote_refs
+                })?
+            } catch {
+                std.NotFound { .. } => return
+            }
+        }
+    }
+    if cb_byte is .Some(off) {
+        if toggle_task_checkbox_in_source(s.source, off) is .Some(pair) {
+            s.source = move pair.0
+            if !s.current_path.is_empty() {
+                try {
+                    let src_bytes: [u8] = s.source
+                    std.sys.Fs.write_atomic(s.current_path, src_bytes)?
+                    s.stamp = file_stamp(s.current_path)
+                } catch {
+                    std.sys.IoError { .. } => s.status_note = "Read-only file"
+                }
+            }
+        }
+    }
+    bump_block_chunk_rev(mut s, block_index)
+}
+
+pub fn handle_gui_msg(mut s: ViewerState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.Fs } {
+    match move msg {
+        .ToggleTheme => {
+            s.dark = !s.dark
+            recolor_ready_mermaid_assets(mut s.mermaid_assets, s.dark)
+            s.doc_rev = s.doc_rev + 1u64
+            s.sidebar_rev = s.sidebar_rev + 1u64
+            s.outline_base_rev = s.outline_base_rev + 1u64
+            if s.doc.image_count > 0u64 {
+                s.images_dirty = true
+            }
+        }
+        .ToggleSidebar => {
+            s.show_sidebar = !s.show_sidebar
+            if s.show_sidebar && s.sidebar_tab == SidebarTab.Outline {
+                s.sync_outline_scroll = true
+            }
+        }
+        .SelectTab { tab } => {
+            s.sidebar_tab = tab
+            if tab == SidebarTab.Outline {
+                s.sync_outline_scroll = true
+            }
+            s.sidebar_rev = s.sidebar_rev + 1u64
+        }
+        .FilterChanged { query } => {
+            s.filter_query = move query
+            s.filtered_files = filter_file_indices(s.files.view_of(), s.filter_query)
+            s.sidebar_rev = s.sidebar_rev + 1u64
+        }
+        .OpenFile { path } => {
+            open_path_in_viewer(mut s, path, true)
+        }
+        .OpenFileIndex { file_index } => {
+            if file_index < s.files.len() {
+                let target_path = s.files[file_index].path.clone()
+                open_path_in_viewer(mut s, target_path, true)
+            }
+        }
+        .ScrollToBlock { block_index } => {
+            if find_heading_index(s.doc.headings.view_of(), block_index) is .Some(_) {
+                s.active_heading_block = .Some(block_index)
+                s.sync_outline_scroll = true
+                s.sidebar_rev = s.sidebar_rev + 1u64
+            }
+            s.pending_scroll_block = .Some(block_index)
+        }
+        .ToggleTask { block_index } => {
+            toggle_task_in_viewer(mut s, block_index)
+        }
+        .CopyBlock { target } => {
+            if s.copied_target is .Some(prev) && prev != target {
+                bump_copy_target_rev(mut s, prev)
+            }
+            if lookup_copy_target_text(s.doc, target) is .Some(text) {
+                s.copied_target = .Some(target)
+                s.last_copied_text = text.clone()
+                s.pending_clipboard = .Some(move text)
+                bump_copy_target_rev(mut s, target)
+            }
+        }
+        .ClearCopied => {
+            if s.copied_target is .Some(prev) {
+                s.copied_target = .None
+                bump_copy_target_rev(mut s, prev)
+            }
+        }
+        .NavigateBack => {
+            if !s.history.is_empty() {
+                try {
+                    let prev = s.history.pop()?
+                    open_path_in_viewer(mut s, prev, false)
+                } catch {
+                    std.NotFound { .. } => s.status_note = "At start of history"
+                }
+            }
+        }
+        .ReloadNow => {
+            reload_current_file(mut s)
+        }
+        .WatchTick => {
+            if s.watch_enabled && !s.current_path.is_empty() {
+                let next_stamp = file_stamp(s.current_path)
+                if next_stamp != s.stamp {
+                    reload_current_file(mut s)
+                }
+            }
+        }
+        .DiscoverFiles => {
+            if s.files_pending {
+                s.files_pending = false
+                let found = discover_markdown_files_bounded(s.base_dir, 4u64, 250u64)
+                if !found.is_empty() {
+                    s.files = move found
+                    s.filtered_files = filter_file_indices(s.files.view_of(), s.filter_query)
+                }
+                s.sidebar_rev = s.sidebar_rev + 1u64
+            }
+        }
+        .Quit => {
+            cmds.quit()
+        }
+    }
+}

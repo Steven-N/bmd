@@ -479,7 +479,7 @@ Toggling between Dark and Light modes rebuilds Mermaid scenes in the matching co
 
 ### 5.5 Offline Capability Enforcement
 
-Unlike browser-based or Electron previewers, `bmd` declares an explicit capability set in `package.blood` that excludes `.Net` and `.Process`. Any accidental attempt by a dependency or future feature to open a network socket or execute a subprocess fails compilation immediately rather than relying on runtime flags or documentation.
+`bmd` declares an explicit capability set in `package.blood` that excludes `.Net` and `.Process`. Any accidental attempt by a dependency or future feature to open a network socket or execute a subprocess fails compilation immediately rather than relying on runtime flags or documentation.
 
 ### 5.6 End-of-Document Anchor
 

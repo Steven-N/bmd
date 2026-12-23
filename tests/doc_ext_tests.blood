@@ -1,0 +1,437 @@
+namespace bmd
+
+// ============================================================================
+// Document Parsing, Extensions, CLI, Files, ANSI & HTML Export Tests
+// ============================================================================
+
+test "parses gfm headings, tasks, tables, code, mermaid, and latex" {
+    let doc = parse_document_lazy(demo_markdown())
+    assert doc.headings.len() >= 4u64
+    assert doc.headings[0u64].level == 1u64
+    assert doc.mermaid_count == 1u64
+    assert doc.math_count == 2u64
+    assert doc.code_count == 2u64
+
+    let saw_table = false
+    let saw_checked = false
+    let saw_unchecked = false
+    let saw_quote = false
+    for blk in doc.blocks {
+        match blk {
+            .Table { headers, rows } => {
+                saw_table = true
+                assert headers.len() == 4u64
+                assert rows.len() == 4u64
+            }
+            .ListItem { task, .. } => {
+                if task == md.TaskState.Checked { saw_checked = true }
+                if task == md.TaskState.Unchecked { saw_unchecked = true }
+            }
+            .Paragraph { quote_depth, .. } => {
+                if quote_depth > 0u64 { saw_quote = true }
+            }
+            _ => ()
+        }
+    }
+    assert saw_table
+    assert saw_checked
+    assert saw_unchecked
+    assert saw_quote
+}
+
+test "extracts display math from double-dollar blocks and rejects single-dollar multiline" {
+    let ok = extract_display_math("$$$$\nx^2 + y^2 = z^2\n$$$$")
+    assert ok is .Some(s) && s == "x^2 + y^2 = z^2"
+    // Single-dollar multiline (`$\n...\n$`) is NOT display math per Pandoc/GitHub.
+    assert extract_display_math("$$\nx^2 + y^2 = z^2\n$$") is .None
+    assert extract_display_math("plain text") is .None
+    assert extract_display_math("$$$$$$$$") is .None
+    // Two separate `$$...$$` spans in one paragraph must not merge into one block.
+    assert extract_display_math("$$$$x$$$$ and $$$$y$$$$") is .None
+}
+
+test "syntax highlights blood code blocks into distinct tones" {
+    let doc = parse_document_lazy("```blood\n// comment\npub fn add(a: u64) -> u64 { a + 1u64 }\n```\n")
+    assert doc.code_count == 1u64
+    let saw_kw = false
+    let saw_comment = false
+    for blk in doc.blocks {
+        if blk is .Code { lang, raw, .. } {
+            assert lang == "blood"
+            let flat = lex_code_block_flat(lang, raw)
+            for sp in flat.spans {
+                if sp.tone == syntax.Tone.Keyword { saw_kw = true }
+                if sp.tone == syntax.Tone.Comment { saw_comment = true }
+            }
+        }
+    }
+    assert saw_kw
+    assert saw_comment
+}
+
+test "renders terminal ansi and standalone html with inline mermaid svg" {
+    let src = "# Hello\n\n```mermaid\nflowchart LR\n  A --> B\n```\n"
+    let ansi = render_terminal(src, 80u64)
+    assert ansi.contains("Hello")
+
+    let html = render_html_standalone("Test Doc", src, true)
+    assert html.contains("<!doctype html>")
+    assert html.contains("<title>Test Doc</title>")
+    assert html.contains("<svg")
+}
+
+test "resolves relative markdown links, bare filename parent, and blocks remote urls" {
+    assert parent_dir_or_dot("DEMO.md") == "."
+    assert parent_dir_or_dot("./DEMO.md") == "."
+    assert parent_dir_or_dot("/repo/docs/guide.md") == "/repo/docs"
+
+    let bare_rel = resolve_markdown_link("DEMO.md", "./README.md")
+    assert bare_rel is .Some(p) && p == "README.md"
+
+    let rel = resolve_markdown_link("/repo/docs/guide.md", "./arch.md#overview")
+    assert rel is .Some(p) && p == "/repo/docs/arch.md"
+    assert resolve_markdown_link("/repo/docs/guide.md", "https://example.com/a.md") is .None
+    assert resolve_markdown_link("/repo/docs/guide.md", "#local-heading") is .None
+    assert resolve_markdown_link("/repo/docs/guide.md", "./diagram.png") is .None
+
+    provide { std.sys.MemFs } {
+        let remote = load_local_image(".", "https://evil.example/pixel.png", true)
+        assert remote is .Err(_)
+    }
+}
+
+test "discovers and fuzzy filters markdown files in temp directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmd_test_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.write_text(tmp.join("README.md"), "# Root\n")?
+        std.sys.Fs.make_dir_all(tmp.join("docs"))?
+        std.sys.write_text(tmp.join("docs/architecture.md"), "# Arch\n")?
+        std.sys.write_text(tmp.join("docs/notes.txt"), "not markdown\n")?
+
+        let files = discover_markdown_files(tmp.path())
+        assert files.len() == 2u64
+
+        let matched = filter_file_indices(files.view_of(), "arch")
+        assert matched.len() == 1u64
+        assert files[matched[0u64]].name == "architecture.md"
+    }
+}
+
+test "parses cli flags cleanly" {
+    let a1 = ["-t", "--width", "100", "README.md"]
+    match parse_cli_args(a1) {
+        .Ok(c) => {
+            assert c.mode == OutputMode.Terminal
+            assert c.width == 100u64
+            assert c.target == "README.md"
+        }
+        .Err(_) => assert false
+    }
+
+    let a2 = ["--html", "--light", "--no-watch", "spec.md"]
+    match parse_cli_args(a2) {
+        .Ok(c) => {
+            assert c.mode == OutputMode.Html
+            assert !c.dark
+            assert !c.watch
+            assert c.target == "spec.md"
+        }
+        .Err(_) => assert false
+    }
+
+    let bad = ["--bogus-flag"]
+    assert parse_cli_args(bad) is .Err(_)
+}
+
+test "parses and renders YAML frontmatter across GUI, HTML, and ANSI with fallbacks and sanitization" {
+    let md_src = "\u{FEFF}---\r\ntitle: Spec Guide\r\ntags: [gfm, latex]\r\nmeta:\r\n  version: \"1.0\"\r\nnotes: |\r\n  line one\r\n  line two\r\n---\r\n\r\n# Real Heading\r\n\r\n- [ ] Check task offset\r\n"
+    let doc = parse_document_lazy(md_src)
+    assert doc.frontmatter is .Some(fm)
+        && fm.entries.len() == 4u64
+        && fm.title is .Some(t) && t == "Spec Guide"
+    // Frontmatter must never pollute Outline headings.
+    assert doc.headings.len() == 1u64
+    assert doc.headings[0u64].title == "Real Heading"
+
+    // Task checkbox byte offset accounts for stripped frontmatter bytes.
+    let cb_off = Option<u64>.None
+    for blk in doc.blocks {
+        if blk is .ListItem { checkbox_byte: .Some(off), .. } {
+            cb_off = .Some(off)
+        }
+    }
+    let .Some(off) = cb_off else { assert false }
+    let toggled = toggle_task_checkbox_in_source(md_src, off)
+    assert toggled is .Some(pair) && pair.0.contains("- [x] Check task offset")
+
+    // Pandoc `...` closer works cleanly too.
+    let dot_doc = parse_document_lazy("---\nauthor: Ada\n...\n\n# Body\n")
+    assert dot_doc.frontmatter is .Some(fm2) && fm2.entries.len() == 1u64
+    assert dot_doc.headings.len() == 1u64 && dot_doc.headings[0u64].title == "Body"
+
+    // CommonMark fallback cases must NOT be misparsed as frontmatter.
+    assert parse_document_lazy("---\n\nParagraph after blank\n---\n").frontmatter is .None
+    assert parse_document_lazy("---\ntitle: Unclosed\n# Still Heading\n").frontmatter is .None
+    assert parse_document_lazy("---\njust plain prose no colon\n---\n").frontmatter is .None
+    assert parse_document_lazy(" ---\ntitle: Indented\n---\n").frontmatter is .None
+
+    // HTML escapes XSS in frontmatter and never emits <hr> + <h2>.
+    let xss_fm = "---\ntitle: <script>alert(1)</script>\n---\n\n# Safe\n"
+    let html = render_html_standalone("", xss_fm, true)
+    assert html.contains("class=\"bmd-frontmatter\"")
+    assert !html.contains("<hr>") && !html.contains("<h2")
+    assert !html.contains("<script>") && html.contains("&lt;script&gt;")
+
+    // ANSI strips raw terminal escape sequences inside frontmatter values.
+    let esc_fm = "---\ntitle: \x1b[31mINJECTED\x1b[0m\n---\n\nBody\n"
+    let ansi = render_terminal(esc_fm, 80u64)
+    assert ansi.contains("INJECTED") && !ansi.contains("\x1b[31mINJECTED")
+}
+
+test "parses and renders GitHub Alerts with strict uppercase and top-level boundaries" {
+    let src = "> [!NOTE]\n> Note body.\n\n> [!TIP]\n> Tip body.\n\n> [!IMPORTANT]\n> Important body.\n\n> [!WARNING]\n>\n> Multi-block warning.\n>\n> - item 1\n> - item 2\n\n> [!CAUTION]\n> Caution body.\n\n> [!note]\n> Lowercase stays blockquote.\n\n> [!NOTE] same line text\n> Stays blockquote.\n\n> [!TIP]\n\n> > [!WARNING]\n> > Nested quote stays blockquote.\n\n- > [!NOTE]\n  > Inside list stays blockquote.\n"
+    let doc = parse_document_lazy(src)
+    let alert_count: u64 = 0u64
+    let saw_warning_multi = false
+    for blk in doc.blocks {
+        if blk is .Alert { kind, blocks } {
+            alert_count = alert_count + 1u64
+            if kind == AlertKind.Warning && blocks.len() >= 3u64 {
+                saw_warning_multi = true
+            }
+        }
+    }
+    assert alert_count == 5u64
+    assert saw_warning_multi
+
+    let html = render_html_standalone("Alerts", src, true)
+    assert html.contains("markdown-alert-note")
+    assert html.contains("markdown-alert-tip")
+    assert html.contains("markdown-alert-important")
+    assert html.contains("markdown-alert-warning")
+    assert html.contains("markdown-alert-caution")
+    assert html.contains("octicon-alert")
+    // Invalid cases remain literal inside blockquotes.
+    assert html.contains("[!note]")
+    assert html.contains("[!NOTE] same line text")
+
+    let ansi = render_terminal(src, 80u64)
+    assert ansi.contains("▲ Warning") && ansi.contains("⊗ Caution") && ansi.contains("[!note]")
+}
+
+test "parses and renders GFM footnotes in BFS order with cycles, duplicates, links, and XSS escaping" {
+    let src = "Second def first[^b], then first[^a], again[^a], exclaim![^a], link[^a](https://example.com), code `[^a]`, missing[^nope].\n\n[^a]: First def with **bold** and nested[^c].\n[^a]: Duplicate def must be ignored.\n[^b]: Multi-block footnote.\n\n    Second indented paragraph.\n[^c]: Cyclic ref back to [^c] and [^a].\n[^unused]: Should be dropped completely.\n"
+    let doc = parse_document_lazy(src)
+    let .Some(fn_bi) = doc.footnote_section_block else { assert false }
+    assert fn_bi < doc.blocks.len()
+    match doc.blocks[fn_bi] {
+        .Footnotes { items } => {
+            // BFS reading order: [^b] -> 1, [^a] -> 2, [^c] (from [^a]) -> 3; [^unused] dropped!
+            assert items.len() == 3u64
+            assert items[0u64].number == 1u64 && items[0u64].label == "b" && items[0u64].blocks.len() == 2u64
+            assert items[1u64].number == 2u64 && items[1u64].label == "a" && items[1u64].ref_count >= 3u64
+            assert items[2u64].number == 3u64 && items[2u64].label == "c"
+            assert !items[0u64].origin_blocks.is_empty()
+        }
+        _ => assert false
+    }
+
+    let html = render_html_standalone("FN", src, false)
+    assert html.contains("<section class=\"footnotes\" data-footnotes>")
+    assert html.contains("id=\"fn-b\"") && html.contains("id=\"fn-a\"") && html.contains("id=\"fn-c\"")
+    assert !html.contains("Duplicate def") && !html.contains("Should be dropped")
+    assert html.contains("href=\"https://example.com\"")
+    assert html.contains("<code>[^a]</code>")
+    assert html.contains("missing[^nope]")
+    assert html.contains("id=\"fnref-a-2\"")
+    assert html.contains("↩&#xFE0E;")
+
+    // XSS payload inside footnote label must be percent-escaped in id & href.
+    let xss_fn = "Hit[^x\"><script>1</script>]\n\n[^x\"><script>1</script>]: Safe body\n"
+    let xss_html = render_html_standalone("XSS", xss_fn, true)
+    assert !xss_html.contains("<script>")
+    assert xss_html.contains("Safe body")
+
+    let ansi = render_terminal(src, 80u64)
+    assert ansi.contains("Footnotes") && ansi.contains("[1]") && ansi.contains("[2]") && ansi.contains("[3]")
+    assert !ansi.contains("Should be dropped")
+}
+
+test "parses and renders inline math vs currency disambiguation across GUI, HTML, and ANSI" {
+    let src = r#"# Graph $K_{5,5}$
+
+Currency: $5 and $10 (diff +$5, escaped \$5.00, total $1,250.00 across $3 buckets).
+
+Inline: $e^{i\pi} + 1 = 0$, backtick $`a_1 + a_2`$, code `$x^2$`, malformed $\frac{1$.
+
+| Expr | Value |
+|---|---|
+| $|x\| \ge 0$ | $5 |
+
+$$
+E = mc^2
+$$
+"#
+    let doc = parse_document_lazy(src)
+    assert doc.inline_math.len() >= 3u64
+    assert doc.math_count == 1u64
+    assert doc.headings.len() == 1u64 && !doc.headings[0u64].title.contains("$$")
+
+    let html = render_html_standalone("Math", src, true)
+    assert html.contains("$$5 and $$10")
+    assert html.contains("+$$5")
+    assert html.contains("$$1,250.00 across $$3")
+    assert html.contains("<span class=\"bmd-math-inline\"><math")
+    assert html.contains("<div class=\"bmd-math-display\"><math")
+    assert !html.contains("<p><div class=\"bmd-math-display\"")
+    assert html.contains("<code>$$x^2$$</code>")
+    assert html.contains("bmd-math-fallback")
+
+    let ansi = render_terminal(src, 80u64)
+    assert ansi.contains("$$5 and $$10")
+    assert ansi.contains("e^(iπ) + 1 = 0")
+    assert ansi.contains("a₁ + a₂")
+    assert ansi.contains("E = mc²")
+
+    // Headless GUI render of combined document with frontmatter + alerts + footnotes + inline math in Dark & Light.
+    let combined = r#"---
+title: Modern Reader Test
+tags: [yaml, alerts, footnotes, math]
+---
+
+# Modern $K_{5,5}$
+
+> [!TIP]
+> Inline $x^2 + 1$ with footnote[^1] and **bold**.
+
+Costs $5 and $10.
+
+[^1]: Note with $a_1 + a_2$.
+"#
+    provide { std.sys.MemFs } {
+        let state = make_viewer_state("modern.md", "", move combined, true)
+        assert state.doc.frontmatter is .Some(_)
+        assert !state.inline_math_assets.is_empty()
+        let .Some(fn_bi) = state.doc.footnote_section_block else { assert false }
+
+        let (sh, sc) = open_headless_scene(true, 1120.0, 780.0)
+        step_viewer(state, mut sh, mut sc)
+
+        // Jump to footnotes block and switch theme to Light.
+        let cmds = ui.Cmds.new<GuiMsg>()
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: fn_bi }, mut cmds)
+        let _ = apply_pending_scroll(mut state, mut sc)
+        handle_gui_msg(mut state, .ToggleTheme, mut cmds)
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+    }
+}
+
+test "perf invariant: scan_ext_mask avoids false positives and parse_document_lazy matches lex_code_block_flat" {
+    // 1. SIMD `scan_ext_mask` zero-false-positive checks.
+    let js_regex_doc: [u8] = "```js\n\"a\".replace(/[^a-z0-9]+/g, \"-\")\n```\n"
+    let m_js = scan_ext_mask(js_regex_doc)
+    assert !m_js.has_fn_def
+    assert !m_js.has_mermaid
+    assert !m_js.has_math_fence
+    assert !m_js.has_dollar
+    assert !m_js.has_alert
+
+    let inline_prose: [u8] = "Just prose with `code`, `mermaid`, and `[^inline]:` mid-line.\n"
+    let m_prose = scan_ext_mask(inline_prose)
+    assert !m_prose.has_fn_def
+    assert !m_prose.has_mermaid
+    assert !m_prose.has_math_fence
+    assert !m_prose.has_dollar
+    assert !m_prose.has_alert
+
+    // Real definitions and fences MUST trigger their corresponding mask bits.
+    let real_fn: [u8] = "Ref[^1].\n\n[^1]: real definition\n"
+    assert scan_ext_mask(real_fn).has_fn_def
+
+    let real_mmd: [u8] = "```mermaid\nflowchart LR\n  A --> B\n```\n"
+    let m_mmd = scan_ext_mask(real_mmd)
+    assert m_mmd.has_mermaid
+    assert !m_mmd.has_fn_def
+    assert !m_mmd.has_math_fence
+
+    let real_math_alert: [u8] = "> [!NOTE]\n> Check $$x$$\n\n~~~latex\nx^2\n~~~\n"
+    let m_ma = scan_ext_mask(real_math_alert)
+    assert m_ma.has_alert && m_ma.has_dollar && m_ma.has_math_fence && !m_ma.has_mermaid
+
+    // 2. `parse_document_lazy` leaves `.Code` lines empty while `lex_code_block_flat` matches `lex_code_block` verbatim.
+    let code_doc_src = "# Code Parity\n\n```blood\n// header comment\npub fn fib(n: u64) -> u64 {\n    if n <= 1u64 { return n }\n    fib(n - 1u64) + fib(n - 2u64)\n}\n```\n\n```rust\nfn main() {\r\n    let s = \"hello\";\r\n\r\n    println!(\"{s}\");\r\n}\r\n```\n\n```json\n{\"ok\": true, \"count\": 42, \"items\": [1, 2, 3]}\n```\n"
+    let lazy_doc = parse_document_lazy(code_doc_src)
+    assert lazy_doc.code_count == 3u64
+
+    let checked_code: u64 = 0u64
+    for bi in 0u64..lazy_doc.blocks.len() {
+        if lazy_doc.blocks[bi] is .Code { lang, raw, lines: lazy_lines, .. } {
+            checked_code = checked_code + 1u64
+            // Lazy parse MUST skip eager per-line `Vec<CodeLine>` allocation.
+            assert lazy_lines.is_empty()
+
+            let flat = lex_code_block_flat(lang, raw)
+            let eager = lex_code_block(lang, raw)
+            assert flat.line_offsets.len() == eager.len() + 1u64
+            assert flat.line_offsets[0u64] == 0u32
+            assert flat.line_offsets[eager.len()].to_u64() == flat.spans.len()
+
+            for li in 0u64..eager.len() {
+                let s0 = flat.line_offsets[li].to_u64()
+                let s1 = flat.line_offsets[li + 1u64].to_u64()
+                let line_spans = eager[li].spans.view_of()
+                assert (s1 - s0) == line_spans.len()
+                for si in 0u64..line_spans.len() {
+                    let fsp = flat.spans[s0 + si]
+                    let esp = line_spans[si]
+                    assert fsp.start.to_u64() == esp.start
+                    assert fsp.end.to_u64() == esp.end
+                    assert fsp.tone == esp.tone
+                }
+            }
+        }
+    }
+    assert checked_code == 3u64
+}
+
+test "perf invariant: filter_file_indices handles empty, single-term, multi-term, and tie-breaking cleanly" {
+    let files = Vec.new<DocFile>()
+    files.push(DocFile { path: "/r/docs/guides/alpha.md", rel: "docs/guides/alpha.md", name: "alpha.md" })
+    files.push(DocFile { path: "/r/alpha.md", rel: "alpha.md", name: "alpha.md" })
+    files.push(DocFile { path: "/r/a/doc.md", rel: "a/doc.md", name: "doc.md" })
+    files.push(DocFile { path: "/r/b/doc.md", rel: "b/doc.md", name: "doc.md" })
+    files.push(DocFile { path: "/r/notes/bench_guide.md", rel: "notes/bench_guide.md", name: "bench_guide.md" })
+    let fv = files.view_of()
+
+    // Empty and whitespace-only queries return all indices in original order.
+    let empty_res = filter_file_indices(fv, "")
+    assert empty_res.len() == 5u64
+    for i in 0u64..5u64 { assert empty_res[i] == i }
+
+    let ws_res = filter_file_indices(fv, "   \t  ")
+    assert ws_res.len() == 5u64
+    for i in 0u64..5u64 { assert ws_res[i] == i }
+
+    // Single-term query ranks shorter exact filename ("alpha.md", idx 1) ahead of longer path (idx 0).
+    let single = filter_file_indices(fv, "alpha")
+    assert single.len() == 2u64
+    assert single[0u64] == 1u64
+    assert single[1u64] == 0u64
+
+    // Multi-term query requires all terms and supports negation.
+    let multi = filter_file_indices(fv, "notes bench")
+    assert multi.len() == 1u64
+    assert multi[0u64] == 4u64
+
+    let negated = filter_file_indices(fv, "alpha !guides")
+    assert negated.len() == 1u64
+    assert negated[0u64] == 1u64
+
+    // Equal score and equal rel length break ties stably by lower original index ("a/doc.md" before "b/doc.md").
+    let tied = filter_file_indices(fv, "doc.md")
+    assert tied.len() >= 2u64
+    assert tied[0u64] == 2u64
+    assert tied[1u64] == 3u64
+}

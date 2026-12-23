@@ -1,0 +1,1230 @@
+namespace bmd
+
+// ============================================================================
+// Document Block Renderers (Mermaid, LaTeX, Flat CSR Code, Frontmatter, Tables, Lists)
+// ============================================================================
+
+priv fn draw_copy_btn(
+    mut v: ui.View<GuiMsg>,
+    target: CopyTarget,
+    is_copied: bool,
+    styles: DocStyles,
+) {
+    let lbl = if is_copied { "✓ Copied" } else { "Copy" }
+    let st = if is_copied { styles.copy_btn_done } else { styles.copy_btn }
+    v.button_styled("copy", lbl, st, GuiMsg.CopyBlock { target })
+}
+
+priv fn mmd_ui_align(a: MmdAlign) -> ui.TextAlign {
+    match a {
+        .Left => ui.TextAlign.Left
+        .Center => ui.TextAlign.Center
+        .Right => ui.TextAlign.Right
+    }
+}
+
+priv fn mmd_ui_font(lbl: MmdLabel, scale: f32) -> ui.Font {
+    let raw_pt = if lbl.size_pt > 1.0 { lbl.size_pt * scale } else { 12.0 * scale }
+    let pt = if raw_pt < 7.0 { 7.0 } else { raw_pt }
+    let face = if lbl.mono {
+        ui.FACE_MONO
+    } else if lbl.weight >= 700u16 {
+        ui.FACE_BOLD
+    } else if lbl.weight >= 600u16 {
+        ui.FACE_SEMIBOLD
+    } else if lbl.weight >= 500u16 {
+        ui.FACE_MEDIUM
+    } else {
+        ui.FACE_REGULAR
+    }
+    ui.Font.aligned(pt, face, mmd_ui_align(lbl.align))
+}
+
+priv fn emit_mmd_stroke(mut ctx: ui.canvas.Ctx, st: MmdStroke, scale: f32) {
+    if !std.f32.is_finite(st.width) || st.width <= 0.0 { return }
+    let caps: u32 = (if st.round_cap { ui.CAP_ROUND } else { 0u32 })
+        | (if st.dash_period > 0.05 { ui.CAP_DASH } else { 0u32 })
+    let style = ui.canvas.StrokeStyle {
+        width: st.width * scale
+        ink: st.color
+        dash_period: if st.dash_period > 0.05 { st.dash_period * scale } else { 0.0 }
+        dash_duty: if st.dash_period > 0.05 { st.dash_duty } else { 1.0 }
+        caps
+    }
+    match st.kind {
+        .Line => {
+            ctx.line(
+                ui.canvas.Pt { x: st.p0.x * scale, y: st.p0.y * scale },
+                ui.canvas.Pt { x: st.p1.x * scale, y: st.p1.y * scale },
+                style,
+            )
+        }
+        .QuadBezier => {
+            ctx.quad_bezier(
+                ui.canvas.Pt { x: st.p0.x * scale, y: st.p0.y * scale },
+                ui.canvas.Pt { x: st.ctrl.x * scale, y: st.ctrl.y * scale },
+                ui.canvas.Pt { x: st.p1.x * scale, y: st.p1.y * scale },
+                style,
+            )
+        }
+        .Arc => {
+            let r = st.p1.x * scale
+            if r > 0.01 {
+                ctx.arc(
+                    ui.canvas.Pt { x: st.p0.x * scale, y: st.p0.y * scale },
+                    r,
+                    st.ctrl.x,
+                    st.ctrl.y,
+                    style,
+                )
+            }
+        }
+    }
+}
+
+priv fn emit_mmd_rect_layer(mut v: ui.View<GuiMsg>, key: str, fills: [MmdRectFill], layer: u8, scale: f32) {
+    let has_any = for i in 0u64..fills.len() {
+        if fills[i].layer == layer && fills[i].w > 0.0 && fills[i].h > 0.0 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_any { return }
+    v.col(key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+        for i in 0u64..fills.len() {
+            let f = fills[i]
+            if f.layer != layer || f.w <= 0.0 || f.h <= 0.0 { continue }
+            let sw = f.w * scale
+            let sh = f.h * scale
+            let min_dim = if sw < sh { sw } else { sh }
+            let r = std.f32.clamp(f.radius * scale, 0.0, min_dim * 0.5)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: f.x * scale, y: f.y * scale, w: sw, h: sh }
+                fill: f.fill
+                radius: r
+                border_w: f.border_w * scale
+                border_color: f.border_color
+            })
+        }
+    }
+}
+
+priv fn emit_mmd_tri_layer(mut v: ui.View<GuiMsg>, key: str, tris: [MmdTri], layer: u8, scale: f32) {
+    let cnt: u64 = 0u64
+    for i in 0u64..tris.len() {
+        if tris[i].layer == layer { cnt = cnt + 1u64 }
+    }
+    if cnt == 0u64 { return }
+    let buf = Vec.with_capacity<ui.engine.TriInst>(cnt)
+    for i in 0u64..tris.len() {
+        let t = tris[i]
+        if t.layer != layer { continue }
+        buf.push(ui.engine.tri_solid(
+            t.a.x * scale, t.a.y * scale,
+            t.b.x * scale, t.b.y * scale,
+            t.c.x * scale, t.c.y * scale,
+            t.color, 1.0, ui.engine.NO_CLIP, t.sharp_bits,
+        ))
+    }
+    v.col(key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+        v.tris(buf.view_of())
+    }
+}
+
+priv fn emit_mmd_stroke_layer(
+    mut v: ui.View<GuiMsg>,
+    prefix: str,
+    strokes: [MmdStroke],
+    layer: u8,
+    disp_w: f32,
+    disp_h: f32,
+    scale: f32,
+) {
+    let cnt: u64 = 0u64
+    for i in 0u64..strokes.len() {
+        if strokes[i].layer == layer { cnt = cnt + 1u64 }
+    }
+    if cnt == 0u64 { return }
+    let chunk_cap: u64 = ui.canvas.CTX_STROKES
+    if cnt <= chunk_cap {
+        // Common path: single static canvas, zero scratch Vec or key string allocation.
+        v.canvas_static(prefix, ui.Size { w: disp_w, h: disp_h }) { mut ctx =>
+            for i in 0u64..strokes.len() {
+                if strokes[i].layer == layer {
+                    emit_mmd_stroke(mut ctx, strokes[i], scale)
+                }
+            }
+        }
+        return
+    }
+    let idxs = Vec.with_capacity<u64>(cnt)
+    for i in 0u64..strokes.len() {
+        if strokes[i].layer == layer { idxs.push(i) }
+    }
+    let offset: u64 = 0u64
+    let ci: u64 = 0u64
+    while offset < idxs.len() {
+        let end = if offset + chunk_cap < idxs.len() { offset + chunk_cap } else { idxs.len() }
+        let lo = offset
+        let hi = end
+        v.canvas_static("${prefix}_$ci", ui.Size { w: disp_w, h: disp_h }) { mut ctx =>
+            for k in lo..hi {
+                emit_mmd_stroke(mut ctx, strokes[idxs[k]], scale)
+            }
+        }
+        offset = end
+        ci = ci + 1u64
+    }
+}
+
+priv fn draw_mermaid_scene_body(
+    mut v: ui.View<GuiMsg>,
+    scene: MmdScene,
+    disp_w: f32,
+    disp_h: f32,
+    scale: f32,
+) {
+    v.col("wrap", ui.Box {
+        w: ui.Sizing.Fill
+        h: ui.Sizing.Hug
+        align: ui.Align.Center
+        pad: ui.Insets.xy(16.0, 14.0)
+    }) { mut v =>
+        v.stack("scene", ui.Box {
+            w: ui.Sizing.Fixed { pt: disp_w }
+            h: ui.Sizing.Fixed { pt: disp_h }
+        }) { mut v =>
+            // Layer 0: Subgraphs & sequence frame backgrounds + dashed borders
+            emit_mmd_rect_layer(mut v, "l0_sub", scene.fills.view_of(), 0u8, scale)
+            emit_mmd_stroke_layer(mut v, "l0_st", scene.strokes.view_of(), 0u8, disp_w, disp_h, scale)
+
+            // Layer 1: Edge paths + solid arrowheads
+            emit_mmd_stroke_layer(mut v, "l1_edge", scene.strokes.view_of(), 1u8, disp_w, disp_h, scale)
+            emit_mmd_tri_layer(mut v, "l1_arr", scene.tris.view_of(), 1u8, scale)
+
+            // Layer 2: Node fills (rects + polygons/ovals) + node outline strokes
+            emit_mmd_rect_layer(mut v, "l2_nf", scene.fills.view_of(), 2u8, scale)
+            emit_mmd_tri_layer(mut v, "l2_nt", scene.tris.view_of(), 2u8, scale)
+            emit_mmd_stroke_layer(mut v, "l2_ns", scene.strokes.view_of(), 2u8, disp_w, disp_h, scale)
+
+            // Layer 3: Edge-label pill backgrounds (drawn strictly over edge strokes)
+            emit_mmd_rect_layer(mut v, "l3_pill", scene.fills.view_of(), 3u8, scale)
+
+            // Layer 4: ALL CoreText labels (drawn strictly last on top of every vector primitive)
+            v.col("l4_lbl", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                for li in 0u64..scene.labels.len() {
+                    let lbl = scene.labels[li]
+                    if lbl.text.is_empty() { continue }
+                    let font = mmd_ui_font(lbl, scale)
+                    let lh = lbl.h * scale
+                    let lw = lbl.w * scale
+                    let slack: f32 = 28.0
+                    let lx = match lbl.align {
+                        .Left => lbl.x * scale
+                        .Center => lbl.x * scale - slack * 0.5
+                        .Right => lbl.x * scale - slack
+                    }
+                    let _ = v.paint_text(lbl.text, ui.PaintText {
+                        at: ui.Rect { x: lx, y: lbl.y * scale - 1.0, w: lw + slack, h: lh + 2.0 }
+                        color: lbl.color
+                        font
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Draw a laid-out `MmdScene` natively in `pkg/ui` with strict Z-ordered child layers so
+/// fills, triangulated shapes, and strokes NEVER paint over text labels.
+priv fn draw_mermaid_scene(
+    mut v: ui.View<GuiMsg>,
+    bi: u64,
+    scene: MmdScene,
+    copy_target: CopyTarget,
+    is_copied: bool,
+    avail_w: f32,
+    styles: DocStyles,
+    body_stamp: u64,
+) {
+    let raw_w = if scene.width > 1.0 { scene.width } else { 200.0 }
+    let raw_h = if scene.height > 1.0 { scene.height } else { 120.0 }
+    let raw_cap = inset_width(avail_w, 36.0, 144.0)
+    let max_pt: f32 = if raw_cap > MERMAID_DEFAULT_MAX_W { MERMAID_DEFAULT_MAX_W } else { raw_cap }
+    let scale = if raw_w > max_pt { max_pt / raw_w } else { 1.0 }
+    let disp_w = raw_w * scale
+    let disp_h = raw_h * scale
+
+    v.col_at("blk", bi, ui.Box {
+        style: styles.mermaid_card
+        w: ui.Sizing.Fill
+        h: ui.Sizing.Hug
+    }) { mut v =>
+        v.row("hdr", ui.Box {
+            style: styles.card_hdr
+            w: ui.Sizing.Fill
+            h: ui.Sizing.Hug
+            justify: .SpaceBetween
+            align: .Center
+        }) { mut v =>
+            v.text("lbl", "mermaid", styles.code_hdr_txt)
+            draw_copy_btn(mut v, copy_target, is_copied, styles)
+        }
+        if body_stamp != 0u64 {
+            v.memo_prefixed("mb", bi, body_stamp) { mut v =>
+                draw_mermaid_scene_body(mut v, scene, disp_w, disp_h, scale)
+            }
+        } else {
+            draw_mermaid_scene_body(mut v, scene, disp_w, disp_h, scale)
+        }
+    }
+}
+
+priv fn draw_diagnostic_card(
+    mut v: ui.View<GuiMsg>,
+    bi: u64,
+    title: str,
+    is_error: bool,
+    message: str,
+    preview: str,
+    pal: Palette,
+    has_source: bool,
+    copy_target: CopyTarget,
+    is_copied: bool,
+    styles: DocStyles,
+) {
+    let box_st = v.style(
+        ui.Style {
+            clip_children: true
+            ..ui.Style.plain()
+                .with_bg(if is_error { pal.danger_bg } else { pal.surface })
+                .with_border(1.0, if is_error { pal.danger } else { pal.border })
+                .with_radius(10.0)
+                .with_pad_xy(16.0, 12.0)
+        }
+    )
+    let title_st = v.style(
+        ui.Style.plain()
+            .with_color(if is_error { pal.danger } else { pal.text })
+            .with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD))
+    )
+    let msg_st = v.style(
+        ui.Style.plain()
+            .with_color(if is_error { pal.danger } else { pal.muted })
+            .with_font(ui.Font.sized(12.0, ui.FACE_REGULAR))
+    )
+    let code_box_st = v.style(
+        ui.Style {
+            clip_children: true
+            ..ui.Style.plain()
+                .with_bg(pal.code_bg)
+                .with_border(1.0, pal.border)
+                .with_radius(6.0)
+                .with_pad_xy(12.0, 8.0)
+        }
+    )
+    let code_txt_st = v.style(
+        ui.Style.plain()
+            .with_color(pal.muted)
+            .with_font(ui.Font.sized(12.0, ui.FACE_MONO))
+    )
+    v.col_at("blk", bi, ui.Box { style: box_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
+        v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, justify: .SpaceBetween, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("t", title, title_st)
+            if has_source {
+                draw_copy_btn(mut v, copy_target, is_copied, styles)
+            }
+        }
+        v.text("m", message, msg_st)
+        if !preview.is_empty() {
+            v.col("pre", ui.Box { style: code_box_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
+                v.text("src", preview, code_txt_st)
+            }
+        }
+    }
+}
+
+priv fn draw_math_box(
+    mut v: ui.View<GuiMsg>,
+    bi: u64,
+    mb: math.tex.MathBox,
+    math_glyphs: [Option<PrebakedMathGlyphs>],
+    math_index: u64,
+    copy_target: CopyTarget,
+    is_copied: bool,
+    avail_w: f32,
+    pal: Palette,
+    styles: DocStyles,
+    body_stamp: u64,
+) {
+    // Card has `pad: xy(12, 10)` on inner wrap and `border: 1.0` on each side (26pt total + 2pt margin).
+    let card_inner_w = inset_width(avail_w, 28.0, 120.0)
+    let pad_x: f32 = if mb.width + 32.0 <= card_inner_w { 16.0 } else { 8.0 }
+    let eq_avail_w = inset_width(card_inner_w, pad_x * 2.0, 48.0)
+
+    let raw_scale: f32 = if mb.width > eq_avail_w && mb.width > 0.0 {
+        eq_avail_w / mb.width
+    } else {
+        1.0
+    }
+    let scale: f32 = if raw_scale < MIN_DISPLAY_MATH_SCALE { MIN_DISPLAY_MATH_SCALE } else { raw_scale }
+
+    let scaled_w = mb.width * scale
+    let scaled_h = mb.height * scale
+    let scaled_d = mb.depth * scale
+    let overflows = scaled_w + pad_x * 2.0 > card_inner_w
+
+    let eq_w: f32 = if overflows {
+        card_inner_w
+    } else if scaled_w + pad_x * 2.0 < 48.0 {
+        48.0
+    } else {
+        scaled_w + pad_x * 2.0
+    }
+    let origin_x: f32 = if overflows { pad_x } else { (eq_w - scaled_w) * 0.5 }
+
+    let pad_y: f32 = if scale < 0.8 { 12.0 } else { 14.0 }
+    let raw_h = scaled_h + scaled_d + pad_y * 2.0
+    let eq_h = if raw_h < 44.0 { 44.0 } else { raw_h }
+    let baseline_y = (eq_h - (scaled_h + scaled_d)) * 0.5 + scaled_h
+
+    v.col_at("blk", bi, ui.Box {
+        style: styles.math_card
+        w: ui.Sizing.Fill
+        h: ui.Sizing.Hug
+    }) { mut v =>
+        v.row("hdr", ui.Box {
+            style: styles.card_hdr
+            w: ui.Sizing.Fill
+            h: ui.Sizing.Hug
+            justify: .SpaceBetween
+            align: .Center
+        }) { mut v =>
+            v.text("lbl", "latex", styles.code_hdr_txt)
+            draw_copy_btn(mut v, copy_target, is_copied, styles)
+        }
+        if body_stamp != 0u64 {
+            v.memo_prefixed("qb", bi, body_stamp) { mut v =>
+                v.col("wrap", ui.Box {
+                    w: ui.Sizing.Fill
+                    h: ui.Sizing.Hug
+                    align: if overflows { ui.Align.Start } else { ui.Align.Center }
+                    pad: ui.Insets.xy(12.0, 10.0)
+                }) { mut v =>
+                    let inner_box = ui.Box {
+                        style: styles.clip_box
+                        w: ui.Sizing.Fixed { pt: eq_w }
+                        h: ui.Sizing.Fixed { pt: eq_h }
+                    }
+                    v.col("eq", inner_box) { mut v =>
+                        paint_math_items_at(mut v, mb, math_glyphs, math_index, origin_x, baseline_y, scale, pal)
+                    }
+                }
+            }
+        } else {
+            v.col("wrap", ui.Box {
+                w: ui.Sizing.Fill
+                h: ui.Sizing.Hug
+                align: if overflows { ui.Align.Start } else { ui.Align.Center }
+                pad: ui.Insets.xy(12.0, 10.0)
+            }) { mut v =>
+                let inner_box = ui.Box {
+                    style: styles.clip_box
+                    w: ui.Sizing.Fixed { pt: eq_w }
+                    h: ui.Sizing.Fixed { pt: eq_h }
+                }
+                v.col("eq", inner_box) { mut v =>
+                    paint_math_items_at(mut v, mb, math_glyphs, math_index, origin_x, baseline_y, scale, pal)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_frontmatter_card(
+    mut v: ui.View<GuiMsg>,
+    fm: Frontmatter,
+    is_copied: bool,
+    avail_w: f32,
+    styles: DocStyles,
+) {
+    if fm.entries.is_empty() { return }
+    let chip_font = ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    let chips_w = inset_width(avail_w, 176.0, 120.0)
+    v.col("frontmatter", ui.Box {
+        style: styles.fm_card
+        w: ui.Sizing.Fill
+        h: ui.Sizing.Hug
+        gap: 6.0
+    }) { mut v =>
+        v.row("hdr_row", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("hdr", "PROPERTIES", styles.fm_hdr)
+            draw_copy_btn(mut v, CopyTarget.Frontmatter, is_copied, styles)
+        }
+        for i in 0u64..fm.entries.len() {
+            let e = fm.entries[i]
+            v.row_ix(i, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 12.0, align: ui.Align.Start }) { mut v =>
+                v.text_box("k", e.key, ui.Sizing.Fixed { pt: 132.0 }, ui.Sizing.Hug, styles.fm_key)
+                if !e.items.is_empty() {
+                    let limit = if e.items.len() > 8u64 { 8u64 } else { e.items.len() }
+                    let chip_labels = Vec.with_capacity<str>(limit + 1u64)
+                    let chip_widths = Vec.with_capacity<f32>(limit + 1u64)
+                    for ci in 0u64..limit {
+                        let (lbl, tw) = truncate_text_to_width(mut v, e.items[ci], chip_font, chips_w - 20.0)
+                        chip_labels.push(move lbl)
+                        chip_widths.push(tw + 18.0)
+                    }
+                    if e.items.len() > limit {
+                        let more_lbl = "+${e.items.len() - limit}"
+                        let mw = v.measure_text(more_lbl, chip_font) + 18.0
+                        chip_labels.push(move more_lbl)
+                        chip_widths.push(mw)
+                    }
+                    let rows = compute_wrapped_rows(chip_widths.view_of(), chips_w, 5.0)
+                    v.col("chips", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+                        for ri in 0u64..rows.len() {
+                            let row = rows[ri]
+                            v.row_ix(ri, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 5.0, align: ui.Align.Center }) { mut v =>
+                                for ci in row.start..row.end {
+                                    let is_more = e.items.len() > limit && ci == chip_labels.len() - 1u64
+                                    let st = if is_more { styles.fm_key } else { styles.fm_chip }
+                                    v.text("c$ci", chip_labels[ci], st)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    v.col("vcol", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
+                        v.text("v", e.value, styles.fm_val)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct CodePaintRun {
+    start: u64
+    end: u64
+    x: f32
+    y: f32
+    w: f32
+    tone: syntax.Tone
+}
+
+@inline
+priv fn is_ascii_no_tab(b: [u8], lo: u64, hi: u64) -> bool {
+    for i in lo..hi {
+        let c = b[i]
+        if c >= 0x80u8 || c == 9u8 {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn push_code_span_runs(
+    mut v: ui.View<GuiMsg>,
+    rb: [u8],
+    raw_n: u64,
+    sp_start: u64,
+    sp_end: u64,
+    tone: syntax.Tone,
+    code_w: f32,
+    ch_w: f32,
+    tab_w: f32,
+    line_h: f32,
+    mono: ui.Font,
+    mut cur_x: f32,
+    mut vis_row: u64,
+    mut paint_runs: Vec<CodePaintRun>,
+) {
+    if sp_start >= sp_end || sp_end > raw_n { return }
+    if is_ascii_no_tab(rb, sp_start, sp_end) {
+        let p = sp_start
+        while p < sp_end {
+            let rem_w = code_w - cur_x
+            let rem_cols = if rem_w >= ch_w { (rem_w / ch_w).to_u64() } else { 0u64 }
+            if rem_cols == 0u64 && cur_x > 0.0 {
+                vis_row = vis_row + 1u64
+                cur_x = 0.0
+                continue
+            }
+            let take_cap = if rem_cols == 0u64 { 1u64 } else { rem_cols }
+            let avail_b = sp_end - p
+            let take = if avail_b < take_cap { avail_b } else { take_cap }
+            let seg_w = (take.to_f64() * ch_w.to_f64()).to_f32()
+            let row_y = (vis_row.to_f64() * line_h.to_f64()).to_f32()
+            paint_runs.push(CodePaintRun {
+                start: p
+                end: p + take
+                x: cur_x
+                y: row_y
+                w: seg_w
+                tone
+            })
+            cur_x = cur_x + seg_w
+            p = p + take
+            if p < sp_end {
+                vis_row = vis_row + 1u64
+                cur_x = 0.0
+            }
+        }
+    } else {
+        // Non-ASCII (CJK, Emoji, BiDi) or tab-containing token: measure UTF-8 scalars accurately.
+        let p = sp_start
+        let seg_start = p
+        let seg_x = cur_x
+        let seg_w: f32 = 0.0
+        while p < sp_end {
+            let b0 = rb[p]
+            if b0 == 9u8 {
+                if p > seg_start {
+                    let row_y = (vis_row.to_f64() * line_h.to_f64()).to_f32()
+                    paint_runs.push(CodePaintRun { start: seg_start, end: p, x: seg_x, y: row_y, w: seg_w, tone })
+                    seg_w = 0.0
+                }
+                let next_tab = (((cur_x / tab_w).to_u64() + 1u64).to_f64() * tab_w.to_f64()).to_f32()
+                if next_tab > code_w && cur_x > 0.0 {
+                    vis_row = vis_row + 1u64
+                    cur_x = 0.0
+                } else {
+                    cur_x = next_tab
+                }
+                p = p + 1u64
+                seg_start = p
+                seg_x = cur_x
+                continue
+            }
+            let step_raw = std.text.scalar_len(b0)
+            let step = if step_raw == 0u64 || p + step_raw > sp_end { 1u64 } else { step_raw }
+            let cw = if b0 < 0x80u8 {
+                ch_w
+            } else {
+                let m = v.measure_bytes(rb[p..(p + step)], mono)
+                if m > 0.5 { m } else { ch_w }
+            }
+            if cur_x > 0.0 && cur_x + cw > code_w {
+                if p > seg_start {
+                    let row_y = (vis_row.to_f64() * line_h.to_f64()).to_f32()
+                    paint_runs.push(CodePaintRun { start: seg_start, end: p, x: seg_x, y: row_y, w: seg_w, tone })
+                }
+                vis_row = vis_row + 1u64
+                cur_x = 0.0
+                seg_start = p
+                seg_x = 0.0
+                seg_w = 0.0
+            }
+            cur_x = cur_x + cw
+            seg_w = seg_w + cw
+            p = p + step
+        }
+        if sp_end > seg_start {
+            let row_y = (vis_row.to_f64() * line_h.to_f64()).to_f32()
+            paint_runs.push(CodePaintRun { start: seg_start, end: sp_end, x: seg_x, y: row_y, w: seg_w, tone })
+        }
+    }
+}
+
+priv fn draw_code_block_body(
+    mut v: ui.View<GuiMsg>,
+    raw: str,
+    code_highlights: [Option<FlatCodeHighlight>],
+    code_index: u64,
+    lines: [CodeLine],
+    avail_w: f32,
+    pal: Palette,
+    styles: DocStyles,
+) {
+    let code_w = inset_width(avail_w, 30.0, 130.0)
+    let mono = ui.Font.sized(13.0, ui.FACE_MONO)
+    let ch_w_raw = v.measure_bytes("M", mono)
+    let ch_w: f32 = if ch_w_raw > 2.0 { ch_w_raw } else { 7.8 }
+    let line_h: f32 = 19.0
+    let tab_w: f32 = ch_w * 4.0
+    let rb: [u8] = raw
+    let raw_n = rb.len()
+
+    let vis_row: u64 = 0u64
+    let paint_runs = Vec.with_capacity<CodePaintRun>(16u64)
+
+    let used_flat = false
+    if code_index < code_highlights.len() {
+        if code_highlights[code_index] is .Some(fh) {
+            used_flat = true
+            let n_off = fh.line_offsets.len()
+            let lc = if n_off > 0u64 { n_off - 1u64 } else { 0u64 }
+            paint_runs.reserve(fh.spans.len() + 8u64)
+            for li in 0u64..lc {
+                let s0 = fh.line_offsets[li].to_u64()
+                let s1 = fh.line_offsets[li + 1u64].to_u64()
+                if s0 >= s1 {
+                    vis_row = vis_row + 1u64
+                    continue
+                }
+                let cur_x: f32 = 0.0
+                for si in s0..s1 {
+                    let sp = fh.spans[si]
+                    push_code_span_runs(
+                        mut v, rb, raw_n, sp.start.to_u64(), sp.end.to_u64(), sp.tone,
+                        code_w, ch_w, tab_w, line_h, mono, mut cur_x, mut vis_row, mut paint_runs,
+                    )
+                }
+                vis_row = vis_row + 1u64
+            }
+        }
+    }
+    if !used_flat && !lines.is_empty() {
+        let lc = lines.len()
+        paint_runs.reserve(lc * 2u64 + 8u64)
+        for li in 0u64..lc {
+            let spans = lines[li].spans.view_of()
+            let nsp = spans.len()
+            if nsp == 0u64 {
+                vis_row = vis_row + 1u64
+                continue
+            }
+            let cur_x: f32 = 0.0
+            for si in 0u64..nsp {
+                let sp = spans[si]
+                push_code_span_runs(
+                    mut v, rb, raw_n, sp.start, sp.end, sp.tone,
+                    code_w, ch_w, tab_w, line_h, mono, mut cur_x, mut vis_row, mut paint_runs,
+                )
+            }
+            vis_row = vis_row + 1u64
+        }
+    } else if !used_flat {
+        let pos: u64 = 0u64
+        while pos < raw_n {
+            let nl = std.bytes.find_byte(rb, pos, raw_n, '\n')
+            let line_end = if nl > pos && rb[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+            if line_end > pos {
+                let cur_x: f32 = 0.0
+                push_code_span_runs(
+                    mut v, rb, raw_n, pos, line_end, syntax.Tone.Plain,
+                    code_w, ch_w, tab_w, line_h, mono, mut cur_x, mut vis_row, mut paint_runs,
+                )
+            }
+            vis_row = vis_row + 1u64
+            pos = if nl < raw_n { nl + 1u64 } else { raw_n }
+        }
+    }
+
+    let total_rows = if vis_row == 0u64 { 1u64 } else { vis_row }
+    let body_h = (total_rows.to_f64() * line_h.to_f64()).to_f32() + 2.0
+
+    v.col("body", ui.Box {
+        w: ui.Sizing.Fill
+        h: ui.Sizing.Hug
+        pad: ui.Insets.xy(14.0, 12.0)
+    }) { mut v =>
+        v.col("canvas", ui.Box {
+            style: styles.clip_box
+            w: ui.Sizing.Fixed { pt: code_w }
+            h: ui.Sizing.Fixed { pt: body_h }
+        }) { mut v =>
+            for pri in 0u64..paint_runs.len() {
+                let pr = paint_runs[pri]
+                let txt: view str = raw[pr.start..pr.end]
+                let _ = v.paint_text(txt, ui.PaintText {
+                    at: ui.Rect { x: pr.x, y: pr.y, w: pr.w + 12.0, h: line_h }
+                    color: tone_color(pal, pr.tone)
+                    font: mono
+                })
+            }
+        }
+    }
+}
+
+priv fn code_block_line_count(
+    raw: str,
+    code_highlights: [Option<FlatCodeHighlight>],
+    code_index: u64,
+    lines: [CodeLine],
+) -> u64 {
+    if code_index < code_highlights.len() {
+        if code_highlights[code_index] is .Some(fh) {
+            let n_off = fh.line_offsets.len()
+            return if n_off > 0u64 { n_off - 1u64 } else { 0u64 }
+        }
+    }
+    if !lines.is_empty() {
+        return lines.len()
+    }
+    count_lines_fast(raw)
+}
+
+priv fn draw_code_block(
+    mut v: ui.View<GuiMsg>,
+    bi: u64,
+    lang: str,
+    raw: str,
+    code_highlights: [Option<FlatCodeHighlight>],
+    code_index: u64,
+    lines: [CodeLine],
+    copy_target: CopyTarget,
+    is_copied: bool,
+    avail_w: f32,
+    pal: Palette,
+    styles: DocStyles,
+    body_stamp: u64,
+) {
+    let lang_label = if lang.is_empty() { "text" } else { lang }
+    let line_count = code_block_line_count(raw, code_highlights, code_index, lines)
+
+    v.col_at("blk", bi, ui.Box { style: styles.code_card, w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
+        v.row("hdr", ui.Box { style: styles.code_hdr, w: ui.Sizing.Fill, h: ui.Sizing.Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("lang", lang_label, styles.code_hdr_txt)
+            v.row("hdr_r", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.text("cnt", "${line_count} lines", styles.code_hdr_txt)
+                draw_copy_btn(mut v, copy_target, is_copied, styles)
+            }
+        }
+        if body_stamp != 0u64 {
+            v.memo_prefixed("cb", bi, body_stamp) { mut v =>
+                draw_code_block_body(mut v, raw, code_highlights, code_index, lines, avail_w, pal, styles)
+            }
+        } else {
+            draw_code_block_body(mut v, raw, code_highlights, code_index, lines, avail_w, pal, styles)
+        }
+    }
+}
+
+priv fn draw_media_card(
+    mut v: ui.View<GuiMsg>,
+    bi: u64,
+    asset: MediaAsset,
+    caption: str,
+    avail_w: f32,
+    styles: DocStyles,
+) {
+    match asset {
+        .Ready { width, height, image_id } => {
+            let raw_w = width.to_f64().to_f32()
+            let raw_h = height.to_f64().to_f32()
+            let raw_cap = inset_width(avail_w, 32.0, 148.0)
+            let max_pt: f32 = if raw_cap > IMAGE_MAX_W { IMAGE_MAX_W } else { raw_cap }
+            let disp_w = if raw_w > max_pt { max_pt } else if raw_w < 32.0 { 32.0 } else { raw_w }
+            let disp_h = if raw_w > max_pt && raw_w > 0.0 {
+                (raw_h.to_f64() * (max_pt.to_f64() / raw_w.to_f64())).to_f32()
+            } else if raw_h < 24.0 {
+                24.0
+            } else {
+                raw_h
+            }
+            v.col_at("blk", bi, ui.Box {
+                style: styles.media_card
+                w: ui.Sizing.Fill
+                h: ui.Sizing.Hug
+                align: ui.Align.Center
+                gap: 8.0
+                pad: ui.Insets.all(14.0)
+            }) { mut v =>
+                v.image("img", ui.Size { w: disp_w, h: disp_h }, image_id)
+                if !caption.is_empty() {
+                    v.text("cap", caption, styles.media_cap)
+                }
+            }
+        }
+        .Failed { message } => {
+            v.col_at("blk", bi, ui.Box { style: styles.err, w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
+                v.text("err", message, styles.err_txt)
+            }
+        }
+        .Pending => {
+            v.col_at("blk", bi, ui.Box { style: styles.media_card, w: ui.Sizing.Fill, h: ui.Sizing.Hug, pad: ui.Insets.all(14.0) }) { mut v =>
+                v.text("wait", "Loading image…", styles.media_cap)
+            }
+        }
+    }
+}
+
+priv fn draw_table(mut v: ui.View<GuiMsg>, bi: u64, headers: [TableCell], rows: [TableRow], styles: DocStyles) {
+    let n_cols = headers.len()
+    if n_cols == 0u64 { return }
+    let tracks = Vec.with_capacity<ui.GridTrack>(n_cols)
+    for _ in 0u64..n_cols {
+        tracks.push(ui.GridTrack.Fr { n: 1.0 })
+    }
+
+    v.col_at("blk", bi, ui.Box { style: styles.table_wrap, w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
+        v.grid("grid", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 0.0 }, tracks.view_of()) { mut v =>
+            for ci in 0u64..n_cols {
+                v.col_at("h", ci, ui.Box { style: styles.table_hdr_bg, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                    v.text("t", headers[ci].text, styles.table_hdr_txt)
+                }
+            }
+            for ri in 0u64..rows.len() {
+                let row_st = if (ri & 1u64) == 0u64 { styles.table_row_even } else { styles.table_row_odd }
+                let cells = rows[ri].cells.view_of()
+                let row_base = ri * n_cols
+                for ci in 0u64..n_cols {
+                    let txt = if ci < cells.len() { cells[ci].text } else { "" }
+                    v.col_ix(row_base + ci, ui.Box { style: row_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                        v.text("t", txt, styles.table_cell_txt)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ListItemMeta {
+    depth: u64
+    ordered: bool
+    ordinal: u64
+    task: md.TaskState
+    prev_is_list: bool
+    next_is_list: bool
+}
+
+priv fn draw_list_item_body(
+    mut v: ui.View<GuiMsg>,
+    text: str,
+    runs: [InlineRun],
+    links: [str],
+    fn_refs: [u64],
+    s: ViewerState,
+    item_w: f32,
+    pal: Palette,
+    styles: DocStyles,
+) {
+    v.col("body", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+        if runs.is_empty() {
+            v.text("t", text, styles.body)
+        } else {
+            draw_rich_inline_flow(
+                mut v, "t", runs, 15.0, ui.FACE_REGULAR, pal.text, item_w,
+                s.inline_math_assets.view_of(), s.inline_math_glyphs.view_of(), pal, styles.clip_box,
+            )
+        }
+        draw_link_pills(mut v, "links", s.current_path, links, item_w, styles)
+        draw_fn_ref_pills(mut v, "fns", fn_refs, s.doc.footnote_section_block, item_w, styles)
+    }
+}
+
+priv fn draw_list_item(
+    mut v: ui.View<GuiMsg>,
+    bi: u64,
+    meta: ListItemMeta,
+    text: str,
+    runs: [InlineRun],
+    links: [str],
+    fn_refs: [u64],
+    s: ViewerState,
+    avail_w: f32,
+    pal: Palette,
+    styles: DocStyles,
+    allow_task_toggle: bool,
+) {
+    let top_pad: f32 = if meta.prev_is_list { 0.0 } else { 4.0 }
+    let bot_pad: f32 = if meta.next_is_list { 0.0 } else { 6.0 }
+    let base_indent = (meta.depth.to_f64() * 22.0).to_f32()
+    let item_w = inset_width(avail_w, base_indent + 40.0, 120.0)
+
+    match meta.task {
+        .Checked | .Unchecked => {
+            let is_checked = meta.task == md.TaskState.Checked
+            let cb_st = if is_checked { styles.check_on } else { styles.check_off }
+            v.row_at("blk", bi, ui.Box {
+                w: ui.Sizing.Fill
+                h: ui.Sizing.Hug
+                gap: 10.0
+                pad: ui.Insets { left: 2.0 + base_indent, top: top_pad, right: 0.0, bottom: bot_pad }
+            }) { mut v =>
+                v.col("cb_wrap", ui.Box {
+                    w: ui.Sizing.Fixed { pt: 16.0 }
+                    h: ui.Sizing.Hug
+                    pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 }
+                }) { mut v =>
+                    v.stack("cb", ui.Box {
+                        style: cb_st
+                        w: ui.Sizing.Fixed { pt: 16.0 }
+                        h: ui.Sizing.Fixed { pt: 16.0 }
+                    }) { mut v =>
+                        if is_checked {
+                            v.canvas_static("chk", ui.Size { w: 16.0, h: 16.0 }) { mut ctx =>
+                                let st = ui.canvas.StrokeStyle {
+                                    width: 2.0
+                                    ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+                                    caps: ui.CAP_ROUND
+                                }
+                                ctx.line(ui.canvas.Pt { x: 3.6, y: 8.3 }, ui.canvas.Pt { x: 6.7, y: 11.4 }, st)
+                                ctx.line(ui.canvas.Pt { x: 6.7, y: 11.4 }, ui.canvas.Pt { x: 12.5, y: 4.9 }, st)
+                            }
+                        }
+                    }
+                    if allow_task_toggle {
+                        v.on_click(.ToggleTask { block_index: bi })
+                    }
+                }
+                draw_list_item_body(mut v, text, runs, links, fn_refs, s, item_w, pal, styles)
+            }
+        }
+        .None => {
+            if meta.ordered {
+                v.row_at("blk", bi, ui.Box {
+                    w: ui.Sizing.Fill
+                    h: ui.Sizing.Hug
+                    gap: 8.0
+                    pad: ui.Insets { left: 2.0 + base_indent, top: top_pad, right: 0.0, bottom: bot_pad }
+                }) { mut v =>
+                    v.text_box("m", "${meta.ordinal}.", ui.Sizing.Fixed { pt: 24.0 }, ui.Sizing.Hug, styles.list_num)
+                    draw_list_item_body(mut v, text, runs, links, fn_refs, s, item_w, pal, styles)
+                }
+            } else {
+                let (dot_st, dot_sz, dot_top): (ui.StyleId, f32, f32) = if meta.depth == 0u64 {
+                    (styles.bullet_disc, 5.5, 7.5)
+                } else if meta.depth == 1u64 {
+                    (styles.bullet_ring, 5.5, 7.5)
+                } else {
+                    (styles.bullet_square, 4.5, 8.0)
+                }
+                v.row_at("blk", bi, ui.Box {
+                    w: ui.Sizing.Fill
+                    h: ui.Sizing.Hug
+                    gap: 8.0
+                    pad: ui.Insets { left: 10.0 + base_indent, top: top_pad, right: 0.0, bottom: bot_pad }
+                }) { mut v =>
+                    v.col("dot_wrap", ui.Box {
+                        w: ui.Sizing.Fixed { pt: 10.0 }
+                        h: ui.Sizing.Hug
+                        align: ui.Align.Center
+                        pad: ui.Insets { left: 0.0, top: dot_top, right: 0.0, bottom: 0.0 }
+                    }) { mut v =>
+                        v.rect("dot", ui.Box {
+                            style: dot_st
+                            w: ui.Sizing.Fixed { pt: dot_sz }
+                            h: ui.Sizing.Fixed { pt: dot_sz }
+                        })
+                    }
+                    draw_list_item_body(mut v, text, runs, links, fn_refs, s, item_w, pal, styles)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_block_range(
+    s: ViewerState,
+    blocks: [DocBlock],
+    start_bi: u64,
+    end_bi: u64,
+    mut v: ui.View<GuiMsg>,
+    avail_w: f32,
+    pal: Palette,
+    styles: DocStyles,
+    top_block_override: Option<u64>,
+    is_top_level: bool,
+    card_body_stamp: u64,
+) {
+    let n_blocks = blocks.len()
+    let hi = if end_bi > n_blocks { n_blocks } else { end_bi }
+    for bi in start_bi..hi {
+        let top_blk = match top_block_override {
+            .Some(tb) => tb
+            .None => bi
+        }
+        let prev_is_list = bi > 0u64 && (blocks[bi - 1u64] is .ListItem { .. })
+        let next_is_list = bi + 1u64 < n_blocks && (blocks[bi + 1u64] is .ListItem { .. })
+        let block_top: f32 = if is_top_level && bi > 0u64 && !prev_is_list { 6.0 } else { 0.0 }
+        match blocks[bi] {
+            .Heading { level, text, runs, footnote_refs } => {
+                let h_idx = if level <= 1u64 { 0u64 } else if level >= 5u64 { 4u64 } else { level - 1u64 }
+                let h_st = styles.headings[h_idx]
+                let h_pt = heading_inline_font_size(level)
+                v.col_at("blk", bi, ui.Box {
+                    w: ui.Sizing.Fill
+                    h: ui.Sizing.Hug
+                    gap: 8.0
+                    pad: ui.Insets { left: 0.0, top: if level <= 2u64 { 14.0 } else { 10.0 }, right: 0.0, bottom: 4.0 }
+                }) { mut v =>
+                    if runs.is_empty() {
+                        v.text("h", text, h_st)
+                    } else {
+                        draw_rich_inline_flow(
+                            mut v, "h", runs.view_of(), h_pt, ui.FACE_BOLD, pal.text, avail_w,
+                            s.inline_math_assets.view_of(), s.inline_math_glyphs.view_of(), pal, styles.clip_box,
+                        )
+                    }
+                    draw_fn_ref_pills(mut v, "fns", footnote_refs.view_of(), s.doc.footnote_section_block, avail_w, styles)
+                    if level <= 2u64 {
+                        v.rect("div", ui.Box { style: styles.rule, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 } })
+                    }
+                }
+            }
+            .Paragraph { text, runs, links, footnote_refs, quote_depth } => {
+                if quote_depth > 0u64 {
+                    let qw = inset_width(avail_w, 48.0, 120.0)
+                    v.row_at("blk", bi, ui.Box {
+                        style: styles.quote_box
+                        w: ui.Sizing.Fill
+                        h: ui.Sizing.Hug
+                        gap: 12.0
+                    }) { mut v =>
+                        v.rect("rail", ui.Box { style: styles.quote_rail, w: ui.Sizing.Fixed { pt: 4.0 }, h: ui.Sizing.Fill })
+                        v.col("qbody", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
+                            if runs.is_empty() {
+                                v.text("p", text, styles.quote_txt)
+                            } else {
+                                draw_rich_inline_flow(
+                                    mut v, "p", runs.view_of(), 14.5, ui.FACE_REGULAR, pal.muted, qw,
+                                    s.inline_math_assets.view_of(), s.inline_math_glyphs.view_of(), pal, styles.clip_box,
+                                )
+                            }
+                            draw_link_pills(mut v, "links", s.current_path, links.view_of(), qw, styles)
+                            draw_fn_ref_pills(mut v, "fns", footnote_refs.view_of(), s.doc.footnote_section_block, qw, styles)
+                        }
+                    }
+                } else {
+                    v.col_at("blk", bi, ui.Box {
+                        w: ui.Sizing.Fill
+                        h: ui.Sizing.Hug
+                        gap: 6.0
+                        pad: ui.Insets { left: 0.0, top: block_top, right: 0.0, bottom: 2.0 }
+                    }) { mut v =>
+                        if runs.is_empty() {
+                            v.text("p", text, styles.body)
+                        } else {
+                            draw_rich_inline_flow(
+                                mut v, "p", runs.view_of(), 15.0, ui.FACE_REGULAR, pal.text, avail_w,
+                                s.inline_math_assets.view_of(), s.inline_math_glyphs.view_of(), pal, styles.clip_box,
+                            )
+                        }
+                        draw_link_pills(mut v, "links", s.current_path, links.view_of(), avail_w, styles)
+                        draw_fn_ref_pills(mut v, "fns", footnote_refs.view_of(), s.doc.footnote_section_block, avail_w, styles)
+                    }
+                }
+            }
+            .ListItem { depth, ordered, ordinal, task, text, runs, links, footnote_refs, .. } => {
+                draw_list_item(
+                    mut v,
+                    bi,
+                    ListItemMeta { depth, ordered, ordinal, task, prev_is_list, next_is_list },
+                    text,
+                    runs.view_of(),
+                    links.view_of(),
+                    footnote_refs.view_of(),
+                    s,
+                    avail_w,
+                    pal,
+                    styles,
+                    is_top_level,
+                )
+            }
+            .Alert { kind, blocks: inner_blocks } => {
+                let k_ix = alert_kind_index(kind)
+                let al_w = inset_width(avail_w, 48.0, 120.0)
+                let hdr_txt = "${alert_icon(kind)}  ${alert_title(kind)}"
+                v.row_at("blk", bi, ui.Box {
+                    style: styles.alert_box[k_ix]
+                    w: ui.Sizing.Fill
+                    h: ui.Sizing.Hug
+                    gap: 12.0
+                }) { mut v =>
+                    v.rect("rail", ui.Box { style: styles.alert_rail[k_ix], w: ui.Sizing.Fixed { pt: 4.0 }, h: ui.Sizing.Fill })
+                    v.col("abody", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
+                        v.text("hdr", hdr_txt, styles.alert_hdr[k_ix])
+                        draw_block_range(s, inner_blocks.view_of(), 0u64, inner_blocks.len(), mut v, al_w, pal, styles, .Some(top_blk), false, 0u64)
+                    }
+                }
+            }
+            .Footnotes { items } => {
+                let fn_w = inset_width(avail_w, 42.0, 120.0)
+                v.col_at("blk", bi, ui.Box {
+                    w: ui.Sizing.Fill
+                    h: ui.Sizing.Hug
+                    gap: 10.0
+                    pad: ui.Insets { left: 0.0, top: 20.0, right: 0.0, bottom: 6.0 }
+                }) { mut v =>
+                    v.rect("div", ui.Box { style: styles.rule, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 } })
+                    v.text("hdr", "Footnotes", styles.fn_hdr)
+                    for fi in 0u64..items.len() {
+                        let item = items[fi]
+                        v.row_ix(fi, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 10.0 }) { mut v =>
+                            v.text_box("n", "${item.number}.", ui.Sizing.Fixed { pt: 26.0 }, ui.Sizing.Hug, styles.fn_num)
+                            v.col("fbody", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 5.0 }) { mut v =>
+                                draw_block_range(s, item.blocks.view_of(), 0u64, item.blocks.len(), mut v, fn_w, pal, styles, .Some(top_blk), false, 0u64)
+                                if !item.origin_blocks.is_empty() {
+                                    v.row("backrefs", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 5.0 }) { mut v =>
+                                        for oi in 0u64..item.origin_blocks.len() {
+                                            let orig = item.origin_blocks[oi]
+                                            let lbl = if oi == 0u64 { "↩" } else { "↩ ${oi + 1u64}" }
+                                            v.action_styled(lbl, styles.fn_pill, GuiMsg.ScrollToBlock { block_index: orig })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Code { index, lang, raw, lines } => {
+                let tgt = CopyTarget.Code { top_block: top_blk, code_index: index }
+                let is_copied = s.copied_target == .Some(tgt)
+                draw_code_block(mut v, bi, lang, raw, s.code_highlights.view_of(), index, lines.view_of(), tgt, is_copied, avail_w, pal, styles, card_body_stamp)
+            }
+            .Mermaid { index, source } => {
+                if index < s.mermaid_assets.len() {
+                    let tgt = CopyTarget.Mermaid { top_block: top_blk, index }
+                    let is_copied = s.copied_target == .Some(tgt)
+                    match s.mermaid_assets[index] {
+                        .Ready { scene } => draw_mermaid_scene(mut v, bi, scene, tgt, is_copied, avail_w, styles, card_body_stamp)
+                        .Failed { title, message, preview, is_error } => {
+                            draw_diagnostic_card(
+                                mut v, bi, title, is_error, message, preview,
+                                pal, !source.is_empty(), tgt, is_copied, styles,
+                            )
+                        }
+                        .Pending => {
+                            v.col_at("blk", bi, ui.Box { style: styles.mermaid_card, w: ui.Sizing.Fill, h: ui.Sizing.Hug, pad: ui.Insets.all(14.0) }) { mut v =>
+                                v.text("wait", "Loading diagram…", styles.media_cap)
+                            }
+                        }
+                    }
+                }
+            }
+            .Math { index, source } => {
+                if index < s.math_assets.len() {
+                    let tgt = CopyTarget.Math { top_block: top_blk, index }
+                    let is_copied = s.copied_target == .Some(tgt)
+                    match s.math_assets[index] {
+                        .Ready { boxed } => {
+                            draw_math_box(mut v, bi, boxed, s.math_glyphs.view_of(), index, tgt, is_copied, avail_w, pal, styles, card_body_stamp)
+                        }
+                        .Failed { title, message, preview } => {
+                            draw_diagnostic_card(
+                                mut v, bi, title, true, message, preview,
+                                pal, !source.is_empty(), tgt, is_copied, styles,
+                            )
+                        }
+                        .Pending => {
+                            v.col_at("blk", bi, ui.Box { style: styles.math_card, w: ui.Sizing.Fill, h: ui.Sizing.Hug, pad: ui.Insets.all(14.0) }) { mut v =>
+                                v.text("wait", "Loading equation…", styles.media_cap)
+                            }
+                        }
+                    }
+                }
+            }
+            .Image { index, alt, dest } => {
+                let cap = if alt.is_empty() { dest } else { alt }
+                if index < s.image_assets.len() {
+                    draw_media_card(mut v, bi, s.image_assets[index], cap, avail_w, styles)
+                } else {
+                    draw_media_card(mut v, bi, MediaAsset.Pending, cap, avail_w, styles)
+                }
+            }
+            .Table { headers, rows } => {
+                draw_table(mut v, bi, headers.view_of(), rows.view_of(), styles)
+            }
+            .Rule => {
+                v.col_at("blk", bi, ui.Box { style: styles.rule, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 } }) { mut _ => () }
+            }
+        }
+    }
+}

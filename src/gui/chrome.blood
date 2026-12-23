@@ -1,0 +1,480 @@
+namespace bmd
+
+// ============================================================================
+// Window Chrome: Sidebar (Chunked Outline + Zero-Clone Files), Toolbar & Virtual Doc Pane
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum SidebarToggleKind {
+    Close
+    Open
+}
+
+priv fn draw_sidebar_toggle(mut v: ui.View<GuiMsg>, pal: Palette, kind: SidebarToggleKind) {
+    let icon_col = pal.muted
+    let glyph_key = if kind == SidebarToggleKind.Close { "sb_close" } else { "sb_open" }
+    v.col("sb_toggle", ui.Box {
+        style: v.style(
+            ui.Style.plain()
+                .with_hover_bg(pal.surface_alt)
+                .with_radius(6.0)
+        )
+        w: ui.Sizing.Fixed { pt: 28.0 }
+        h: ui.Sizing.Fixed { pt: 28.0 }
+        align: ui.Align.Center
+        justify: ui.Justify.Center
+    }) { mut v =>
+        v.stack("icon", ui.Box {
+            w: ui.Sizing.Fixed { pt: 16.0 }
+            h: ui.Sizing.Fixed { pt: 15.0 }
+        }) { mut v =>
+            v.rect("frame", ui.Box {
+                style: v.style(
+                    ui.Style.plain()
+                        .with_bg(ui.Color.clear())
+                        .with_border(1.5, icon_col)
+                        .with_radius(3.2)
+                )
+                w: ui.Sizing.Fixed { pt: 16.0 }
+                h: ui.Sizing.Fixed { pt: 15.0 }
+            })
+            v.canvas_static(glyph_key, ui.Size { w: 16.0, h: 15.0 }) { mut ctx =>
+                let st = ui.canvas.StrokeStyle {
+                    width: 1.5
+                    ink: icon_col
+                    caps: ui.CAP_ROUND
+                }
+                ctx.line(ui.canvas.Pt { x: 5.5, y: 1.2 }, ui.canvas.Pt { x: 5.5, y: 13.8 }, st)
+                if kind == SidebarToggleKind.Close {
+                    ctx.line(ui.canvas.Pt { x: 11.7, y: 4.8 }, ui.canvas.Pt { x: 9.1, y: 7.5 }, st)
+                    ctx.line(ui.canvas.Pt { x: 9.1, y: 7.5 }, ui.canvas.Pt { x: 11.7, y: 10.2 }, st)
+                } else {
+                    ctx.line(ui.canvas.Pt { x: 9.4, y: 4.8 }, ui.canvas.Pt { x: 12.0, y: 7.5 }, st)
+                    ctx.line(ui.canvas.Pt { x: 12.0, y: 7.5 }, ui.canvas.Pt { x: 9.4, y: 10.2 }, st)
+                }
+            }
+        }
+    }
+    v.on_click(.ToggleSidebar)
+}
+
+priv fn draw_toolbar(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
+    // When the sidebar is collapsed, reserve leading gutter on macOS for window traffic lights.
+    let left_pad: f32 = if s.show_sidebar { 16.0 } else { MAC_TRAFFIC_GUTTER }
+    let btn_st = v.style(
+        ui.Style.plain()
+            .with_bg(pal.surface_alt)
+            .with_hover_bg(pal.accent_soft)
+            .with_color(pal.text)
+            .with_border(1.0, pal.border)
+            .with_radius(6.0)
+            .with_pad_xy(10.0, 5.0)
+            .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
+    )
+
+    v.row("toolbar", ui.Box {
+        style: v.style(
+            ui.Style.plain()
+                .with_bg(pal.surface)
+                .with_pad(ui.Insets { left: left_pad, top: 8.0, right: 14.0, bottom: 8.0 })
+        )
+        w: ui.Sizing.Fill
+        h: ui.Sizing.Fixed { pt: HEADER_H }
+        justify: .SpaceBetween
+        align: .Center
+    }) { mut v =>
+        v.row("left", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: 8.0, align: .Center }) { mut v =>
+            if !s.show_sidebar {
+                draw_sidebar_toggle(mut v, pal, SidebarToggleKind.Open)
+            }
+            if !s.history.is_empty() {
+                v.button_styled("back", "← Back", btn_st, .NavigateBack)
+            }
+            v.text(
+                "fname",
+                s.title,
+                v.style(
+                    ui.Style.plain()
+                        .with_color(pal.text)
+                        .with_font(ui.Font.sized(13.5, ui.FACE_SEMIBOLD))
+                ),
+            )
+            if !s.status_note.is_empty() {
+                v.text(
+                    "note",
+                    "· ${s.status_note}",
+                    v.style(
+                        ui.Style.plain()
+                            .with_color(pal.muted)
+                            .with_font(ui.Font.sized(11.5, ui.FACE_MONO))
+                    ),
+                )
+            }
+        }
+        v.row("right", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: 8.0, align: .Center }) { mut v =>
+            if !s.current_path.is_empty() {
+                v.button_styled("reload", "↻", btn_st, .ReloadNow)
+            }
+            let theme_lbl = if s.dark { "☀ Light" } else { "☾ Dark" }
+            v.button_styled("theme", theme_lbl, btn_st, .ToggleTheme)
+        }
+    }
+}
+
+priv fn draw_outline_chunk(
+    s: ViewerState,
+    mut v: ui.View<GuiMsg>,
+    pal: Palette,
+    h0: u64,
+    h1: u64,
+) {
+    let zst = ui.StyleId.none()
+    let idle_lvl: [ui.StyleId; 6] = [zst, zst, zst, zst, zst, zst]
+    let act_lvl: [ui.StyleId; 6] = [zst, zst, zst, zst, zst, zst]
+    for hi in h0..h1 {
+        let h = s.doc.headings[hi]
+        let is_active = match s.active_heading_block {
+            .Some(ab) => ab == h.block_index
+            .None => false
+        }
+        let lv_ix = if h.level <= 1u64 { 0u64 } else if h.level >= 6u64 { 5u64 } else { h.level - 1u64 }
+        let indent = (lv_ix.to_f64() * 10.0).to_f32()
+        let h_font = ui.Font.sized(
+            if h.level == 1u64 { 13.0 } else { 12.0 },
+            if is_active || h.level <= 2u64 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR },
+        )
+        let cached = if is_active { act_lvl[lv_ix] } else { idle_lvl[lv_ix] }
+        let h_btn_st = if !cached.is_none() {
+            cached
+        } else {
+            let made = v.style(
+                ui.Style.plain()
+                    .with_bg(if is_active { pal.accent_soft } else { ui.Color.clear() })
+                    .with_hover_bg(pal.surface_alt)
+                    .with_color(if is_active { pal.accent } else if h.level <= 2u64 { pal.text } else { pal.muted })
+                    .with_radius(6.0)
+                    .with_pad_xy(8.0, 5.0)
+                    .with_font(h_font)
+            )
+            if is_active { act_lvl[lv_ix] = made } else { idle_lvl[lv_ix] = made }
+            made
+        }
+        let max_lbl_w = inset_width(SIDEBAR_INNER_W, indent, 48.0)
+        if indent > 0.0 {
+            v.row("h$hi", ui.Box {
+                w: ui.Sizing.Fill
+                h: ui.Sizing.Hug
+                pad: ui.Insets { left: indent, top: 0.0, right: 0.0, bottom: 0.0 }
+            }) { mut v =>
+                match truncate_text_if_needed(mut v, h.title, h_font, max_lbl_w) {
+                    .Some((fitted, _)) => {
+                        v.button_box("b", fitted, ui.Sizing.Fill, ui.Sizing.Hug, h_btn_st, .ScrollToBlock { block_index: h.block_index })
+                    }
+                    .None => {
+                        v.button_box("b", h.title, ui.Sizing.Fill, ui.Sizing.Hug, h_btn_st, .ScrollToBlock { block_index: h.block_index })
+                    }
+                }
+            }
+        } else {
+            match truncate_text_if_needed(mut v, h.title, h_font, max_lbl_w) {
+                .Some((fitted, _)) => {
+                    v.button_box("h$hi", fitted, ui.Sizing.Fill, ui.Sizing.Hug, h_btn_st, .ScrollToBlock { block_index: h.block_index })
+                }
+                .None => {
+                    v.button_box("h$hi", h.title, ui.Sizing.Fill, ui.Sizing.Hug, h_btn_st, .ScrollToBlock { block_index: h.block_index })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_sidebar(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
+    let tab_active = v.style(
+        ui.Style.plain()
+            .with_bg(pal.accent_soft)
+            .with_color(pal.accent)
+            .with_border(1.0, pal.accent)
+            .with_radius(6.0)
+            .with_pad_xy(10.0, 5.0)
+            .with_font(ui.Font.sized(12.0, ui.FACE_SEMIBOLD))
+    )
+    let tab_idle = v.style(
+        ui.Style.plain()
+            .with_bg(pal.surface)
+            .with_color(pal.muted)
+            .with_border(1.0, pal.border)
+            .with_radius(6.0)
+            .with_pad_xy(10.0, 5.0)
+            .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
+    )
+    let item_st = v.style(
+        ui.Style.plain()
+            .with_bg(ui.Color.clear())
+            .with_hover_bg(pal.surface_alt)
+            .with_color(pal.text)
+            .with_radius(6.0)
+            .with_pad_xy(8.0, 6.0)
+            .with_font(ui.Font.sized(12.5, ui.FACE_REGULAR))
+    )
+    let item_active = v.style(
+        ui.Style.plain()
+            .with_bg(pal.accent_soft)
+            .with_color(pal.accent)
+            .with_radius(6.0)
+            .with_pad_xy(8.0, 6.0)
+            .with_font(ui.Font.sized(12.5, ui.FACE_SEMIBOLD))
+    )
+    let muted_st = v.style(
+        ui.Style.plain()
+            .with_color(pal.muted)
+            .with_font(ui.Font.sized(11.5, ui.FACE_REGULAR))
+    )
+
+    v.col("sidebar", ui.Box {
+        style: v.style(ui.Style.plain().with_bg(pal.sidebar_bg))
+        w: ui.Sizing.Fixed { pt: SIDEBAR_W }
+        h: ui.Sizing.Fill
+    }) { mut v =>
+        // Top header bar reserves macOS traffic-light gutter on the left and anchors the collapse toggle on the right edge.
+        v.row("sb_hdr", ui.Box {
+            w: ui.Sizing.Fill
+            h: ui.Sizing.Fixed { pt: HEADER_H }
+            pad: ui.Insets { left: MAC_TRAFFIC_GUTTER, top: 8.0, right: 10.0, bottom: 8.0 }
+            justify: ui.Justify.End
+            align: ui.Align.Center
+        }) { mut v =>
+            draw_sidebar_toggle(mut v, pal, SidebarToggleKind.Close)
+        }
+
+        v.col("sb_body", ui.Box {
+            w: ui.Sizing.Fill
+            h: ui.Sizing.Fill
+            gap: 10.0
+            pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 10.0 }
+        }) { mut v =>
+            v.row("tabs", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
+                let files_st = if s.sidebar_tab == SidebarTab.Files { tab_active } else { tab_idle }
+                let outline_st = if s.sidebar_tab == SidebarTab.Outline { tab_active } else { tab_idle }
+                v.button_styled("tab_files", "Files (${s.files.len()})", files_st, .SelectTab { tab: .Files })
+                v.button_styled("tab_out", "Outline (${s.doc.headings.len()})", outline_st, .SelectTab { tab: .Outline })
+            }
+
+            if s.sidebar_tab == SidebarTab.Files {
+                v.field(
+                    "filter",
+                    "Fuzzy filter files…",
+                    s.filter_query,
+                    ui.FieldSpec {
+                        style: v.style(
+                            ui.Style.plain()
+                                .with_bg(pal.bg)
+                                .with_color(pal.text)
+                                .with_border(1.0, pal.border)
+                                .with_radius(6.0)
+                                .with_pad_xy(8.0, 6.0)
+                                .with_font(ui.Font.sized(12.5, ui.FACE_REGULAR))
+                        )
+                        h: ui.Sizing.Fixed { pt: 32.0 }
+                    },
+                ) { move q =>
+                    GuiMsg.FilterChanged { query: move q }
+                }
+                v.scroll("file_list", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                    v.col_rev("file_col", s.sidebar_rev, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 3.0 }) { mut v =>
+                        if s.filtered_files.is_empty() {
+                            v.text("empty", if s.files_pending { "Scanning…" } else { "No Markdown files" }, muted_st)
+                        } else {
+                            let file_font_idle = ui.Font.sized(12.5, ui.FACE_REGULAR)
+                            let file_font_act = ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+                            for fi in 0u64..s.filtered_files.len() {
+                                let idx = s.filtered_files[fi]
+                                if idx < s.files.len() {
+                                    let f = s.files[idx]
+                                    let is_cur = f.path == s.current_path
+                                    let st = if is_cur { item_active } else { item_st }
+                                    let f_font = if is_cur { file_font_act } else { file_font_idle }
+                                    match truncate_text_if_needed(mut v, f.rel, f_font, SIDEBAR_INNER_W) {
+                                        .Some((label, _)) => {
+                                            v.button_box("f$fi", label, ui.Sizing.Fill, ui.Sizing.Hug, st, .OpenFileIndex { file_index: idx })
+                                        }
+                                        .None => {
+                                            v.button_box("f$fi", f.rel, ui.Sizing.Fill, ui.Sizing.Hug, st, .OpenFileIndex { file_index: idx })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                v.scroll("outline_list", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                    v.col("outline_col", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 3.0 }) { mut v =>
+                        let nh = s.doc.headings.len()
+                        if nh == 0u64 {
+                            v.text("empty", "No headings", muted_st)
+                        } else {
+                            // Partition headings into memoized chunks of 8 (`>= 8` nodes -> MemoLayout active).
+                            // Moving active heading only rebuilds the 1-2 affected chunks instead of all headings.
+                            let h0: u64 = 0u64
+                            let oc: u64 = 0u64
+                            while h0 < nh {
+                                let h1_raw = h0 + OUTLINE_CHUNK_SIZE
+                                let h1 = if h1_raw > nh { nh } else { h1_raw }
+                                let act_slot: u64 = 0u64
+                                if s.active_heading_block is .Some(ab) {
+                                    for hi in h0..h1 {
+                                        if s.doc.headings[hi].block_index == ab {
+                                            act_slot = (hi - h0) + 1u64
+                                            break
+                                        }
+                                    }
+                                }
+                                let o_stamp = std.hash.mix64((s.outline_base_rev << 8u64) ^ act_slot)
+                                v.memo_prefixed("oh", oc, o_stamp) { mut v =>
+                                    draw_outline_chunk(s, mut v, pal, h0, h1)
+                                }
+                                h0 = h1
+                                oc = oc + 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ensure_doc_styles(mut v: ui.View<GuiMsg>, pal: Palette, mut cached: Option<DocStyles>) {
+    if cached is .None {
+        cached = .Some(intern_doc_styles(mut v, pal))
+    }
+}
+
+@inline
+priv fn is_split_body_card(blk: DocBlock) -> bool {
+    blk is .Code { .. } | .Mermaid { .. } | .Math { .. }
+}
+
+priv fn draw_document_pane(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
+    let has_responsive = doc_has_responsive_blocks(s.doc)
+    let eff_avail_w: f32 = if has_responsive {
+        let vw = v.width()
+        let side: f32 = if s.show_sidebar { SIDEBAR_W + SIDEBAR_DIVIDER_W } else { 0.0 }
+        let inner = inset_width(vw, side + DOC_PAD_TOTAL_X, DOC_MIN_W)
+        if inner >= DOC_MAX_W {
+            DOC_MAX_W
+        } else {
+            // Floor to 8pt buckets so responsive boxes never exceed actual column width and
+            // continuous window resize avoids per-pixel rebuild storms.
+            let q = ((inner.to_u64() >> 3u64) << 3u64).to_f32()
+            if q < DOC_MIN_W { DOC_MIN_W } else { q }
+        }
+    } else {
+        DOC_MAX_W
+    }
+    let w_bucket: u64 = if eff_avail_w >= DOC_MAX_W {
+        0xFFFFu64
+    } else {
+        (eff_avail_w.to_u64() >> 3u64) & 0xFFFFu64
+    }
+    let base_stamp = std.hash.mix64((s.doc_rev << 16u64) | w_bucket)
+
+    v.scroll("doc_scroll", ui.Box {
+        w: ui.Sizing.Fill
+        h: ui.Sizing.Fill
+        align: ui.Align.Center
+        pad: ui.Insets.xy(DOC_PAD_X, DOC_PAD_X)
+    }) { mut v =>
+        v.col("doc_col", ui.Box {
+            w: ui.Sizing.Fill
+            h: ui.Sizing.Hug
+            max_w: DOC_MAX_W
+            gap: DOC_BLOCK_GAP
+        }) { mut v =>
+            let cached_styles = Option<DocStyles>.None
+            let blocks = s.doc.blocks.view_of()
+            let nb = blocks.len()
+            let nc = s.doc_chunks.len()
+            let c_first = if s.vis_chunk_first < nc { s.vis_chunk_first } else { nc }
+            let c_end = if s.vis_chunk_end <= nc { s.vis_chunk_end } else { nc }
+            let vis_first_blk = if c_first < c_end { s.doc_chunks[c_first].start } else { 0u64 }
+            let vis_end_blk = if c_first < c_end { s.doc_chunks[c_end - 1u64].end } else { 0u64 }
+
+            if vis_first_blk == 0u64 {
+                if s.doc.frontmatter is .Some(fm) {
+                    let fm_stamp = std.hash.mix64(base_stamp ^ s.fm_rev.wrapping_mul(0x517C_C1B7_2722_0A95u64))
+                    v.memo("fm_memo", fm_stamp) { mut v =>
+                        ensure_doc_styles(mut v, pal, mut cached_styles)
+                        if cached_styles is .Some(styles) {
+                            draw_frontmatter_card(mut v, fm, s.copied_target == .Some(.Frontmatter), eff_avail_w, styles)
+                        }
+                    }
+                }
+            } else {
+                let top_raw = s.fm_stride + ui.engine.points(s.block_heights.top(vis_first_blk)) - DOC_BLOCK_GAP
+                let top_h = if top_raw > 0.0 { top_raw } else { 0.0 }
+                if top_h > 0.0 {
+                    v.spacer("vtop", ui.Sizing.Fill, ui.Sizing.Fixed { pt: top_h })
+                }
+            }
+
+            let card_body_stamp = if base_stamp == 0u64 { 1u64 } else { base_stamp }
+            for ci in c_first..c_end {
+                let ch = s.doc_chunks[ci]
+                if ch.end == ch.start + 1u64 && is_split_body_card(blocks[ch.start]) {
+                    ensure_doc_styles(mut v, pal, mut cached_styles)
+                    if cached_styles is .Some(styles) {
+                        draw_block_range(s, blocks, ch.start, ch.end, mut v, eff_avail_w, pal, styles, .None, true, card_body_stamp)
+                    }
+                } else {
+                    let crev = if ci < s.chunk_revs.len() { s.chunk_revs[ci] } else { 0u64 }
+                    let c_stamp = std.hash.mix64(base_stamp ^ crev.wrapping_mul(0x9E37_79B9_7F4A_7C15u64))
+                    v.memo_prefixed("c", ci, c_stamp) { mut v =>
+                        ensure_doc_styles(mut v, pal, mut cached_styles)
+                        if cached_styles is .Some(styles) {
+                            draw_block_range(s, blocks, ch.start, ch.end, mut v, eff_avail_w, pal, styles, .None, true, 0u64)
+                        }
+                    }
+                }
+            }
+
+            if vis_end_blk < nb {
+                let rem_u = s.block_heights.total() - s.block_heights.top(vis_end_blk)
+                let bot_raw = ui.engine.points(rem_u) - DOC_BLOCK_GAP
+                let bot_h = if bot_raw > 0.0 { bot_raw } else { 0.0 }
+                if bot_h > 0.0 {
+                    v.spacer("vbot", ui.Sizing.Fill, ui.Sizing.Fixed { pt: bot_h })
+                }
+            }
+            v.spacer("bottom_pad", ui.Sizing.Fill, ui.Sizing.Fixed { pt: DOC_BOTTOM_PAD })
+        }
+    }
+}
+
+/// Top-level `pkg/ui` frame builder for `bmd`. Pure and testable headlessly.
+pub fn draw_viewer(s: ViewerState, mut v: ui.View<GuiMsg>) {
+    let pal = palette_for(s.dark)
+    let root_st = v.style(ui.Style.plain().with_bg(pal.bg))
+
+    v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods {}, .ToggleTheme)
+    v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods {}, .ToggleSidebar)
+    v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { cmd: true }, .ToggleSidebar)
+    v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods {}, .ReloadNow)
+    v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods { cmd: true }, .ReloadNow)
+    v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods {}, .Quit)
+    v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { cmd: true }, .Quit)
+    v.key(ui.KeyIn.Backspace, ui.Mods {}, .NavigateBack)
+
+    let sep_st = v.style(ui.Style.plain().with_bg(pal.border))
+    v.row("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+        if s.show_sidebar {
+            draw_sidebar(s, mut v, pal)
+            v.rect("sb_sep", ui.Box { style: sep_st, w: ui.Sizing.Fixed { pt: SIDEBAR_DIVIDER_W }, h: ui.Sizing.Fill })
+        }
+        v.col("workspace", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            draw_toolbar(s, mut v, pal)
+            v.rect("tb_sep", ui.Box { style: sep_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 } })
+            draw_document_pane(s, mut v, pal)
+        }
+    }
+}

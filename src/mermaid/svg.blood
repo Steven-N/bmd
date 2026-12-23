@@ -1,0 +1,422 @@
+namespace bmd
+
+// ============================================================================
+// Standalone Static SVG 1.1 Exporter (`bmd --mermaid` and `bmd --html`)
+// ============================================================================
+
+@derive(Copy)
+priv struct MmdHexCache {
+    has0: bool
+    has1: bool
+    c0: ui.Color
+    c1: ui.Color
+    h0: [u8; 7]
+    h1: [u8; 7]
+    next_slot: u8
+}
+
+priv fn MmdHexCache.new() -> MmdHexCache {
+    let z: [u8; 7] = [35u8, 48u8, 48u8, 48u8, 48u8, 48u8, 48u8]
+    MmdHexCache {
+        has0: false
+        has1: false
+        c0: ui.Color.clear()
+        c1: ui.Color.clear()
+        h0: z
+        h1: z
+        next_slot: 0u8
+    }
+}
+
+@inline
+priv fn mmd_color_eq(a: ui.Color, b: ui.Color) -> bool {
+    a.r == b.r && a.g == b.g && a.b == b.b
+}
+
+@overflow(wrap)
+priv fn mmd_svg_push_f32(mut out: std.bytes.Bytes, x: f32) {
+    if !std.f32.is_finite(x) {
+        out.push_byte('0')
+        return
+    }
+    let neg = x < 0.0
+    let ax = if neg { 0.0 - x } else { x }
+    if ax < 0.005 {
+        out.push_byte('0')
+        return
+    }
+    if ax < 1000000000.0 {
+        let scaled = (ax.to_f64() * 100.0 + 0.5).to_u64()
+        if scaled == 0u64 {
+            out.push_byte('0')
+            return
+        }
+        let ip = scaled / 100u64
+        let fp = scaled - ip * 100u64
+        let buf: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let pos: u64 = 0u64
+        if neg {
+            buf[pos] = '-'
+            pos = pos + 1u64
+        }
+        if ip < 10u64 {
+            buf[pos] = 48u8 + ip.to_u8()
+            pos = pos + 1u64
+        } else if ip < 100u64 {
+            let d1 = ip / 10u64
+            buf[pos] = 48u8 + d1.to_u8()
+            buf[pos + 1u64] = 48u8 + (ip - d1 * 10u64).to_u8()
+            pos = pos + 2u64
+        } else if ip < 1000u64 {
+            let d1 = ip / 100u64
+            let rem = ip - d1 * 100u64
+            let d2 = rem / 10u64
+            buf[pos] = 48u8 + d1.to_u8()
+            buf[pos + 1u64] = 48u8 + d2.to_u8()
+            buf[pos + 2u64] = 48u8 + (rem - d2 * 10u64).to_u8()
+            pos = pos + 3u64
+        } else if ip < 10000u64 {
+            let d1 = ip / 1000u64
+            let r1 = ip - d1 * 1000u64
+            let d2 = r1 / 100u64
+            let r2 = r1 - d2 * 100u64
+            let d3 = r2 / 10u64
+            buf[pos] = 48u8 + d1.to_u8()
+            buf[pos + 1u64] = 48u8 + d2.to_u8()
+            buf[pos + 2u64] = 48u8 + d3.to_u8()
+            buf[pos + 3u64] = 48u8 + (r2 - d3 * 10u64).to_u8()
+            pos = pos + 4u64
+        } else {
+            let digits: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            let n: u64 = 0u64
+            let v = ip
+            while v > 0u64 {
+                digits[n] = 48u8 + (v % 10u64).to_u8()
+                v = v / 10u64
+                n = n + 1u64
+            }
+            while n > 0u64 {
+                n = n - 1u64
+                buf[pos] = digits[n]
+                pos = pos + 1u64
+            }
+        }
+        if fp != 0u64 {
+            buf[pos] = '.'
+            pos = pos + 1u64
+            let d1 = fp / 10u64
+            let d2 = fp - d1 * 10u64
+            buf[pos] = 48u8 + d1.to_u8()
+            pos = pos + 1u64
+            if d2 != 0u64 {
+                buf[pos] = 48u8 + d2.to_u8()
+                pos = pos + 1u64
+            }
+        }
+        out.push_bytes(buf[0u64..pos])
+        return
+    }
+    let s: str = ""
+    std.text.push_f64_trimmed(mut s, x.to_f64(), 2u8)
+    out.push_str(s)
+}
+
+@inline
+@overflow(wrap)
+priv fn mmd_svg_push_hex(mut out: std.bytes.Bytes, mut cache: MmdHexCache, c: ui.Color) {
+    if cache.has0 && mmd_color_eq(c, cache.c0) {
+        out.push_bytes(cache.h0)
+        return
+    }
+    if cache.has1 && mmd_color_eq(c, cache.c1) {
+        out.push_bytes(cache.h1)
+        return
+    }
+    let r = ui.linear_to_srgb_u8(c.r).to_u64()
+    let g = ui.linear_to_srgb_u8(c.g).to_u64()
+    let b = ui.linear_to_srgb_u8(c.b).to_u64()
+    let hex: [u8; 7] = [
+        35u8,
+        std.enc.hex_digit_lower((r >> 4u64) & 15u64),
+        std.enc.hex_digit_lower(r & 15u64),
+        std.enc.hex_digit_lower((g >> 4u64) & 15u64),
+        std.enc.hex_digit_lower(g & 15u64),
+        std.enc.hex_digit_lower((b >> 4u64) & 15u64),
+        std.enc.hex_digit_lower(b & 15u64),
+    ]
+    if cache.next_slot == 0u8 {
+        cache.has0 = true
+        cache.c0 = c
+        cache.h0 = hex
+        cache.next_slot = 1u8
+    } else {
+        cache.has1 = true
+        cache.c1 = c
+        cache.h1 = hex
+        cache.next_slot = 0u8
+    }
+    out.push_bytes(hex)
+}
+
+priv fn mmd_svg_emit_stroke(mut out: std.bytes.Bytes, mut cache: MmdHexCache, st: MmdStroke) {
+    if !std.f32.is_finite(st.width) || st.width <= 0.0 { return }
+    match st.kind {
+        .Line => {
+            out.push_str("<path d=\"M ")
+            mmd_svg_push_f32(mut out, st.p0.x); out.push_byte(' '); mmd_svg_push_f32(mut out, st.p0.y)
+            out.push_str(" L ")
+            mmd_svg_push_f32(mut out, st.p1.x); out.push_byte(' '); mmd_svg_push_f32(mut out, st.p1.y)
+            out.push_byte('"')
+        }
+        .QuadBezier => {
+            out.push_str("<path d=\"M ")
+            mmd_svg_push_f32(mut out, st.p0.x); out.push_byte(' '); mmd_svg_push_f32(mut out, st.p0.y)
+            out.push_str(" Q ")
+            mmd_svg_push_f32(mut out, st.ctrl.x); out.push_byte(' '); mmd_svg_push_f32(mut out, st.ctrl.y)
+            out.push_byte(' ')
+            mmd_svg_push_f32(mut out, st.p1.x); out.push_byte(' '); mmd_svg_push_f32(mut out, st.p1.y)
+            out.push_byte('"')
+        }
+        .Arc => {
+            let r = st.p1.x
+            if r <= 0.05 { return }
+            let sweep = st.ctrl.y - st.ctrl.x
+            if std.f32.abs(sweep) >= std.f32.TAU - 0.001 {
+                out.push_str("<circle cx=\"")
+                mmd_svg_push_f32(mut out, st.p0.x)
+                out.push_str("\" cy=\"")
+                mmd_svg_push_f32(mut out, st.p0.y)
+                out.push_str("\" r=\"")
+                mmd_svg_push_f32(mut out, r)
+                out.push_byte('"')
+            } else {
+                let sx = st.p0.x + r * std.f32.cos(st.ctrl.x)
+                let sy = st.p0.y + r * std.f32.sin(st.ctrl.x)
+                let ex = st.p0.x + r * std.f32.cos(st.ctrl.y)
+                let ey = st.p0.y + r * std.f32.sin(st.ctrl.y)
+                let large = std.f32.abs(sweep) > std.f32.PI
+                let pos = sweep >= 0.0
+                out.push_str("<path d=\"M ")
+                mmd_svg_push_f32(mut out, sx); out.push_byte(' '); mmd_svg_push_f32(mut out, sy)
+                out.push_str(" A ")
+                mmd_svg_push_f32(mut out, r); out.push_byte(' '); mmd_svg_push_f32(mut out, r)
+                out.push_str(if large { if pos { " 0 1 1 " } else { " 0 1 0 " } } else if pos { " 0 0 1 " } else { " 0 0 0 " })
+                mmd_svg_push_f32(mut out, ex); out.push_byte(' '); mmd_svg_push_f32(mut out, ey)
+                out.push_byte('"')
+            }
+        }
+    }
+    out.push_str(" fill=\"none\" stroke=\"")
+    mmd_svg_push_hex(mut out, mut cache, st.color)
+    out.push_str("\" stroke-width=\"")
+    mmd_svg_push_f32(mut out, st.width)
+    out.push_str("\" stroke-linecap=\"round\" stroke-linejoin=\"round\"")
+    if st.dash_period > 0.05 {
+        let on = st.dash_period * std.f32.clamp(st.dash_duty, 0.1, 0.9)
+        out.push_str(" stroke-dasharray=\"")
+        mmd_svg_push_f32(mut out, on)
+        out.push_byte(' ')
+        mmd_svg_push_f32(mut out, st.dash_period - on)
+        out.push_byte('"')
+    }
+    out.push_str("/>\n")
+}
+
+/// Append an `MmdScene` as clean, standalone static SVG 1.1 markup into `out`.
+@overflow(wrap)
+pub fn mmd_scene_write_svg(scene: MmdScene, dark: bool, mut out: std.bytes.Bytes) {
+    let th = mmd_theme_for(dark)
+    let cache = MmdHexCache.new()
+    let w = if scene.width > 1.0 { scene.width } else { 200.0 }
+    let h = if scene.height > 1.0 { scene.height } else { 120.0 }
+    let est = 512u64 + scene.fills.len() * 128u64 + scene.tris.len() * 104u64 + scene.strokes.len() * 160u64 + scene.labels.len() * 208u64
+    out.reserve(est)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    mmd_svg_push_f32(mut out, w)
+    out.push_str("\" height=\"")
+    mmd_svg_push_f32(mut out, h)
+    out.push_str("\" viewBox=\"0 0 ")
+    mmd_svg_push_f32(mut out, w)
+    out.push_byte(' ')
+    mmd_svg_push_f32(mut out, h)
+    out.push_str("\" role=\"img\">\n<rect x=\"0\" y=\"0\" width=\"")
+    mmd_svg_push_f32(mut out, w)
+    out.push_str("\" height=\"")
+    mmd_svg_push_f32(mut out, h)
+    out.push_str("\" rx=\"10\" fill=\"")
+    mmd_svg_push_hex(mut out, mut cache, th.canvas_bg)
+    out.push_str("\"/>\n")
+
+    let fills_v = scene.fills.view_of()
+    let tris_v = scene.tris.view_of()
+    let strokes_v = scene.strokes.view_of()
+
+    // Emit strictly by visual layer 0..3: fills -> tris -> strokes per layer, then labels on top.
+    for ly in 0u64..4u64 {
+        let want = ly.to_u8()
+        if want != 1u8 {
+            for i in 0u64..fills_v.len() {
+                let f = fills_v[i]
+                if f.layer != want || f.w <= 0.0 || f.h <= 0.0 { continue }
+                out.push_str("<rect x=\"")
+                mmd_svg_push_f32(mut out, f.x)
+                out.push_str("\" y=\"")
+                mmd_svg_push_f32(mut out, f.y)
+                out.push_str("\" width=\"")
+                mmd_svg_push_f32(mut out, f.w)
+                out.push_str("\" height=\"")
+                mmd_svg_push_f32(mut out, f.h)
+                out.push_str("\" rx=\"")
+                mmd_svg_push_f32(mut out, f.radius)
+                out.push_str("\" fill=\"")
+                mmd_svg_push_hex(mut out, mut cache, f.fill)
+                out.push_byte('"')
+                if f.border_w > 0.0 && f.border_color.a > 0.0 {
+                    out.push_str(" stroke=\"")
+                    mmd_svg_push_hex(mut out, mut cache, f.border_color)
+                    out.push_str("\" stroke-width=\"")
+                    mmd_svg_push_f32(mut out, f.border_w)
+                    out.push_byte('"')
+                }
+                out.push_str("/>\n")
+            }
+        }
+        if want == 1u8 || want == 2u8 {
+            let open_tri = false
+            let open_col = ui.Color.clear()
+            for i in 0u64..tris_v.len() {
+                let t = tris_v[i]
+                if t.layer != want { continue }
+                if !open_tri {
+                    out.push_str("<path d=\"M ")
+                    open_tri = true
+                    open_col = t.color
+                } else if mmd_color_eq(t.color, open_col) {
+                    out.push_str(" M ")
+                } else {
+                    out.push_str("\" fill=\"")
+                    mmd_svg_push_hex(mut out, mut cache, open_col)
+                    out.push_str("\"/>\n<path d=\"M ")
+                    open_col = t.color
+                }
+                mmd_svg_push_f32(mut out, t.a.x); out.push_byte(' '); mmd_svg_push_f32(mut out, t.a.y)
+                out.push_str(" L ")
+                mmd_svg_push_f32(mut out, t.b.x); out.push_byte(' '); mmd_svg_push_f32(mut out, t.b.y)
+                out.push_str(" L ")
+                mmd_svg_push_f32(mut out, t.c.x); out.push_byte(' '); mmd_svg_push_f32(mut out, t.c.y)
+                out.push_str(" Z")
+            }
+            if open_tri {
+                out.push_str("\" fill=\"")
+                mmd_svg_push_hex(mut out, mut cache, open_col)
+                out.push_str("\"/>\n")
+            }
+        }
+        if want != 3u8 {
+            let open_st = false
+            let open_col = ui.Color.clear()
+            let open_w: f32 = 0.0
+            let prev_end = MmdPt {}
+            for i in 0u64..strokes_v.len() {
+                let st = strokes_v[i]
+                if st.layer != want || !std.f32.is_finite(st.width) || st.width <= 0.0 { continue }
+                let can_batch = (st.kind is .Line || st.kind is .QuadBezier) && st.dash_period <= 0.05
+                if !can_batch {
+                    if open_st {
+                        out.push_str("\" fill=\"none\" stroke=\"")
+                        mmd_svg_push_hex(mut out, mut cache, open_col)
+                        out.push_str("\" stroke-width=\"")
+                        mmd_svg_push_f32(mut out, open_w)
+                        out.push_str("\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n")
+                        open_st = false
+                    }
+                    mmd_svg_emit_stroke(mut out, mut cache, st)
+                    continue
+                }
+                if !open_st {
+                    out.push_str("<path d=\"M ")
+                    mmd_svg_push_f32(mut out, st.p0.x); out.push_byte(' '); mmd_svg_push_f32(mut out, st.p0.y)
+                    open_st = true
+                    open_col = st.color
+                    open_w = st.width
+                } else if mmd_color_eq(st.color, open_col) && st.width == open_w {
+                    let dx = st.p0.x - prev_end.x
+                    let dy = st.p0.y - prev_end.y
+                    if dx * dx + dy * dy > 0.0025 {
+                        out.push_str(" M ")
+                        mmd_svg_push_f32(mut out, st.p0.x); out.push_byte(' '); mmd_svg_push_f32(mut out, st.p0.y)
+                    }
+                } else {
+                    out.push_str("\" fill=\"none\" stroke=\"")
+                    mmd_svg_push_hex(mut out, mut cache, open_col)
+                    out.push_str("\" stroke-width=\"")
+                    mmd_svg_push_f32(mut out, open_w)
+                    out.push_str("\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n<path d=\"M ")
+                    mmd_svg_push_f32(mut out, st.p0.x); out.push_byte(' '); mmd_svg_push_f32(mut out, st.p0.y)
+                    open_col = st.color
+                    open_w = st.width
+                }
+                if st.kind is .Line {
+                    out.push_str(" L ")
+                    mmd_svg_push_f32(mut out, st.p1.x); out.push_byte(' '); mmd_svg_push_f32(mut out, st.p1.y)
+                } else {
+                    out.push_str(" Q ")
+                    mmd_svg_push_f32(mut out, st.ctrl.x); out.push_byte(' '); mmd_svg_push_f32(mut out, st.ctrl.y)
+                    out.push_byte(' ')
+                    mmd_svg_push_f32(mut out, st.p1.x); out.push_byte(' '); mmd_svg_push_f32(mut out, st.p1.y)
+                }
+                prev_end = st.p1
+            }
+            if open_st {
+                out.push_str("\" fill=\"none\" stroke=\"")
+                mmd_svg_push_hex(mut out, mut cache, open_col)
+                out.push_str("\" stroke-width=\"")
+                mmd_svg_push_f32(mut out, open_w)
+                out.push_str("\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n")
+            }
+        }
+    }
+
+    let labels_v = scene.labels.view_of()
+    for i in 0u64..labels_v.len() {
+        let lbl = labels_v[i]
+        if lbl.text.is_empty() { continue }
+        let anchor = match lbl.align {
+            .Left => "start"
+            .Center => "middle"
+            .Right => "end"
+        }
+        let tx = match lbl.align {
+            .Left => lbl.x
+            .Center => lbl.x + lbl.w * 0.5
+            .Right => lbl.x + lbl.w
+        }
+        let ty = lbl.y + lbl.h * 0.5
+        out.push_str("<text x=\"")
+        mmd_svg_push_f32(mut out, tx)
+        out.push_str("\" y=\"")
+        mmd_svg_push_f32(mut out, ty)
+        out.push_str("\" text-anchor=\"")
+        out.push_str(anchor)
+        out.push_str("\" dominant-baseline=\"central\" font-family=\"")
+        out.push_str(if lbl.mono { "ui-monospace,SFMono-Regular,Menlo,monospace" } else { "-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" })
+        out.push_str("\" font-size=\"")
+        mmd_svg_push_f32(mut out, lbl.size_pt)
+        out.push_str("\" font-weight=\"")
+        out.push_u64(lbl.weight.to_u64())
+        out.push_str("\" fill=\"")
+        mmd_svg_push_hex(mut out, mut cache, lbl.color)
+        out.push_str("\">")
+        push_xml_escaped(mut out, lbl.text, true)
+        out.push_str("</text>\n")
+    }
+    out.push_str("</svg>\n")
+}
+
+/// Export an `MmdScene` to clean, standalone static SVG 1.1 markup.
+pub fn mmd_scene_to_svg(scene: MmdScene, dark: bool) -> str {
+    let est = 512u64 + scene.fills.len() * 128u64 + scene.tris.len() * 104u64 + scene.strokes.len() * 160u64 + scene.labels.len() * 208u64
+    let out = std.bytes.Bytes.with_capacity(est)
+    mmd_scene_write_svg(scene, dark, mut out)
+    out.into_str_lossy()
+}

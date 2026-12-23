@@ -1,0 +1,742 @@
+namespace bmd
+
+// ============================================================================
+// Rich Inline Flow (Zero-Copy Coalesced Runs), Prebaked Math Painting & Pills
+// ============================================================================
+
+priv fn paint_math_items_at(
+    mut v: ui.View<GuiMsg>,
+    mb: math.tex.MathBox,
+    glyphs: [Option<PrebakedMathGlyphs>],
+    glyph_idx: u64,
+    origin_x: f32,
+    baseline_y: f32,
+    scale: f32,
+    pal: Palette,
+) {
+    let sc = if scale <= 0.0 { 1.0 } else { scale }
+    for i in 0u64..mb.items.len() {
+        match mb.items[i] {
+            .Rule { x, y, width, height } => {
+                let raw_h = height * sc
+                let rule_h = if raw_h < 0.85 { 0.85 } else { raw_h }
+                let mid_y = baseline_y - (y + height * 0.5) * sc
+                let top_y = mid_y - rule_h * 0.5
+                let rule_w = width * sc
+                if rule_w > 0.0 {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x: origin_x + x * sc, y: top_y, w: rule_w, h: rule_h }
+                        fill: pal.text
+                    })
+                }
+            }
+            .Glyph { x, y, size, codepoint, .. } => {
+                let raw_pt = size * sc
+                let pt = if raw_pt < 5.5 { 5.5 } else { raw_pt }
+                // With `trim_cap: true`, single-line text baseline sits at
+                // `top_y + (h + cap) * 0.5`. Using `h = 1.8 * pt` and `cap ≈ 0.705 * pt`
+                // puts the glyph baseline at `top_y + 1.2525 * pt == baseline_y - y * sc`.
+                let top_y = baseline_y - y * sc - pt * 1.25
+                let spec = ui.PaintText {
+                    at: ui.Rect { x: origin_x + x * sc, y: top_y, w: pt * 2.8, h: pt * 1.8 }
+                    color: pal.text
+                    font: ui.Font.sized(pt, ui.FACE_REGULAR)
+                    trim_cap: true
+                }
+                let painted = false
+                if glyph_idx < glyphs.len() {
+                    if glyphs[glyph_idx] is .Some(pb) {
+                        if i < pb.lens.len() && pb.lens[i] > 0u8 {
+                            let off = pb.offsets[i].to_u64()
+                            let glen = pb.lens[i].to_u64()
+                            if off + glen <= pb.text.len {
+                                let gslice: view str = pb.text[off..(off + glen)]
+                                let _ = v.paint_text(gslice, spec)
+                                painted = true
+                            }
+                        }
+                    }
+                }
+                if !painted {
+                    let glyph_str = std.text.from_scalar(codepoint)
+                    let _ = v.paint_text(glyph_str, spec)
+                }
+            }
+            .Text { x, y, size, byte_off, byte_len } => {
+                if mb.text_at(byte_off, byte_len) is .Some(run) {
+                    let raw_pt = size * sc
+                    let pt = if raw_pt < 5.5 { 5.5 } else { raw_pt }
+                    let top_y = baseline_y - y * sc - pt * 1.25
+                    let run_w = (byte_len.to_f64() * pt.to_f64() * 0.9).to_f32() + pt * 2.0 + 12.0
+                    let _ = v.paint_text(run, ui.PaintText {
+                        at: ui.Rect { x: origin_x + x * sc, y: top_y, w: run_w, h: pt * 1.8 }
+                        color: pal.text
+                        font: ui.Font.sized(pt, ui.FACE_REGULAR)
+                        trim_cap: true
+                    })
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum FlowAtomKind {
+    Word { run_idx: u32, start: u32, end: u32 }
+    Space { run_idx: u32, start: u32, end: u32 }
+    HardBreak
+    CodePill { run_idx: u32 }
+    MathFallback { extra_idx: u32 }
+    FootnoteSup { extra_idx: u32 }
+    MathBox { asset_index: u64, scale: f32 }
+}
+
+@derive(Copy)
+priv struct FlowAtom {
+    kind: FlowAtomKind
+    style: InlineStyle
+    w: f32
+    ascent: f32
+    descent: f32
+}
+
+priv struct FlowFonts {
+    reg: ui.Font
+    bold: ui.Font
+    mono: ui.Font
+    sup: ui.Font
+    base_pt: f32
+    mono_pt: f32
+    sup_pt: f32
+    def_asc: f32
+    def_desc: f32
+}
+
+@derive(Copy)
+priv struct FlowAtomPos {
+    x: f32
+    line: u64
+    skip: bool
+}
+
+priv struct WrappedFlow {
+    positions: Vec<FlowAtomPos>
+    line_baselines: Vec<f32>
+    box_h: f32
+}
+
+@inline
+priv fn word_paint_group(st: InlineStyle) -> u8 {
+    match st {
+        .Bold | .BoldItalic => 1u8
+        .Link => 2u8
+        .Strike => 3u8
+        _ => 0u8
+    }
+}
+
+@overflow(wrap)
+priv fn tokenize_inline_atoms(
+    mut v: ui.View<GuiMsg>,
+    runs: [InlineRun],
+    max_w: f32,
+    fonts: FlowFonts,
+    inline_math_assets: [MathAsset],
+) -> (Vec<FlowAtom>, Vec<str>) {
+    let atoms = Vec.with_capacity<FlowAtom>(runs.len() * 3u64 + 4u64)
+    let extras = Vec.new<str>()
+    let reg_space_w = v.measure_bytes(" ", fonts.reg)
+    let bold_space_w = v.measure_bytes(" ", fonts.bold)
+
+    for ri in 0u64..runs.len() {
+        let r = runs[ri]
+        let ri32 = ri.to_u32()
+        match r.style {
+            .Math => {
+                let added_box = false
+                if r.math_index is .Some(mid) {
+                    if mid < inline_math_assets.len() {
+                        if inline_math_assets[mid] is .Ready { boxed } {
+                            let avail_math_w = if max_w > 8.0 { max_w - 8.0 } else { max_w }
+                            let raw_sc: f32 = if boxed.width > avail_math_w && boxed.width > 0.0 {
+                                avail_math_w / boxed.width
+                            } else {
+                                1.0
+                            }
+                            let sc: f32 = if raw_sc < MIN_INLINE_MATH_SCALE { MIN_INLINE_MATH_SCALE } else { raw_sc }
+                            let scaled_w = boxed.width * sc
+                            let atom_w = if scaled_w + 4.0 > max_w { max_w } else { scaled_w + 4.0 }
+                            let scaled_h = boxed.height * sc
+                            let scaled_d = boxed.depth * sc
+                            let asc = if scaled_h + 2.0 > fonts.def_asc { scaled_h + 2.0 } else { fonts.def_asc }
+                            let desc = if scaled_d + 2.0 > fonts.def_desc { scaled_d + 2.0 } else { fonts.def_desc }
+                            atoms.push(FlowAtom {
+                                kind: FlowAtomKind.MathBox { asset_index: mid, scale: sc }
+                                style: InlineStyle.Math
+                                w: atom_w
+                                ascent: asc
+                                descent: desc
+                            })
+                            added_box = true
+                        }
+                    }
+                }
+                if !added_box {
+                    let fb = "$$${r.text}$$"
+                    let fw = v.measure_text(fb, fonts.mono) + 8.0
+                    let eidx = extras.len().to_u32()
+                    extras.push(move fb)
+                    atoms.push(FlowAtom {
+                        kind: FlowAtomKind.MathFallback { extra_idx: eidx }
+                        style: InlineStyle.Code
+                        w: fw
+                        ascent: fonts.def_asc
+                        descent: fonts.def_desc
+                    })
+                }
+            }
+            .FootnoteRef => {
+                let lbl = "[${r.text}]"
+                let fw = v.measure_text(lbl, fonts.sup) + 3.0
+                let eidx = extras.len().to_u32()
+                extras.push(move lbl)
+                atoms.push(FlowAtom {
+                    kind: FlowAtomKind.FootnoteSup { extra_idx: eidx }
+                    style: InlineStyle.FootnoteRef
+                    w: fw
+                    ascent: fonts.base_pt * 1.05
+                    descent: fonts.def_desc
+                })
+            }
+            .Code => {
+                let cw = v.measure_text(r.text, fonts.mono) + 8.0
+                atoms.push(FlowAtom {
+                    kind: FlowAtomKind.CodePill { run_idx: ri32 }
+                    style: InlineStyle.Code
+                    w: cw
+                    ascent: fonts.def_asc
+                    descent: fonts.def_desc
+                })
+            }
+            _ => {
+                let is_bold = r.style == InlineStyle.Bold || r.style == InlineStyle.BoldItalic
+                let font = if is_bold { fonts.bold } else { fonts.reg }
+                let space_w = if is_bold { bold_space_w } else { reg_space_w }
+                let tb: [u8] = r.text
+                let tn = tb.len()
+                let pos: u64 = 0u64
+                while pos < tn {
+                    let c = tb[pos]
+                    if c == '\n' {
+                        atoms.push(FlowAtom {
+                            kind: FlowAtomKind.HardBreak
+                            style: r.style
+                            w: 0.0
+                            ascent: fonts.def_asc
+                            descent: fonts.def_desc
+                        })
+                        pos = pos + 1u64
+                    } else if c == ' ' || c == '\t' {
+                        let s0 = pos
+                        while pos < tn && (tb[pos] == ' ' || tb[pos] == '\t') {
+                            pos = pos + 1u64
+                        }
+                        atoms.push(FlowAtom {
+                            kind: FlowAtomKind.Space { run_idx: ri32, start: s0.to_u32(), end: pos.to_u32() }
+                            style: r.style
+                            w: space_w
+                            ascent: fonts.def_asc
+                            descent: fonts.def_desc
+                        })
+                    } else {
+                        let w0 = pos
+                        while pos < tn && tb[pos] != ' ' && tb[pos] != '\t' && tb[pos] != '\n' {
+                            pos = pos + 1u64
+                        }
+                        let ww = v.measure_bytes(tb[w0..pos], font)
+                        atoms.push(FlowAtom {
+                            kind: FlowAtomKind.Word { run_idx: ri32, start: w0.to_u32(), end: pos.to_u32() }
+                            style: r.style
+                            w: ww
+                            ascent: fonts.def_asc
+                            descent: fonts.def_desc
+                        })
+                    }
+                }
+            }
+        }
+    }
+    (move atoms, move extras)
+}
+
+@overflow(wrap)
+priv fn wrap_flow_atoms(atoms: [FlowAtom], max_w: f32, fonts: FlowFonts) -> WrappedFlow {
+    let na = atoms.len()
+    let positions = Vec.with_capacity<FlowAtomPos>(na)
+    let line_baselines = Vec.new<f32>()
+
+    let cur_line: u64 = 0u64
+    let cur_x: f32 = 0.0
+    let cur_asc: f32 = fonts.def_asc
+    let cur_desc: f32 = fonts.def_desc
+    let total_h: f32 = 2.0
+    let line_gap: f32 = 4.0
+
+    for ai in 0u64..na {
+        let a = atoms[ai]
+        if a.kind is .HardBreak {
+            line_baselines.push(total_h + cur_asc)
+            total_h = total_h + cur_asc + cur_desc + line_gap
+            cur_line = cur_line + 1u64
+            cur_x = 0.0
+            cur_asc = fonts.def_asc
+            cur_desc = fonts.def_desc
+            positions.push(FlowAtomPos { x: 0.0, line: cur_line, skip: true })
+            continue
+        }
+        if a.kind is .Space { .. } && cur_x == 0.0 {
+            positions.push(FlowAtomPos { x: 0.0, line: cur_line, skip: true })
+            continue
+        }
+        if cur_x > 0.0 && cur_x + a.w > max_w {
+            line_baselines.push(total_h + cur_asc)
+            total_h = total_h + cur_asc + cur_desc + line_gap
+            cur_line = cur_line + 1u64
+            cur_x = 0.0
+            cur_asc = fonts.def_asc
+            cur_desc = fonts.def_desc
+            if a.kind is .Space { .. } {
+                positions.push(FlowAtomPos { x: 0.0, line: cur_line, skip: true })
+                continue
+            }
+        }
+        positions.push(FlowAtomPos { x: cur_x, line: cur_line, skip: false })
+        cur_x = cur_x + a.w
+        if a.ascent > cur_asc { cur_asc = a.ascent }
+        if a.descent > cur_desc { cur_desc = a.descent }
+    }
+    line_baselines.push(total_h + cur_asc)
+    total_h = total_h + cur_asc + cur_desc + 4.0
+    let min_h = fonts.base_pt * 1.4
+    let box_h = if total_h < min_h { min_h } else { total_h }
+    WrappedFlow {
+        positions: move positions
+        line_baselines: move line_baselines
+        box_h
+    }
+}
+
+priv fn paint_code_pill(
+    mut v: ui.View<GuiMsg>,
+    label: view str,
+    x: f32,
+    by: f32,
+    w: f32,
+    fonts: FlowFonts,
+    pal: Palette,
+) {
+    let pill_top = by - fonts.mono_pt * 0.94
+    let pill_h = fonts.mono_pt * 1.32
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect { x, y: pill_top, w, h: pill_h }
+        fill: pal.surface_alt
+        radius: 4.0
+        border_w: 1.0
+        border_color: pal.border
+    })
+    let _ = v.paint_text(label, ui.PaintText {
+        at: ui.Rect { x: x + 4.0, y: by - fonts.mono_pt * 1.25, w: w + 8.0, h: fonts.mono_pt * 1.8 }
+        color: pal.text
+        font: fonts.mono
+        trim_cap: true
+    })
+}
+
+@overflow(wrap)
+priv fn paint_flow_atoms(
+    mut v: ui.View<GuiMsg>,
+    runs: [InlineRun],
+    atoms: [FlowAtom],
+    extras: [str],
+    wrapped: WrappedFlow,
+    fonts: FlowFonts,
+    base_color: ui.Color,
+    inline_math_assets: [MathAsset],
+    inline_math_glyphs: [Option<PrebakedMathGlyphs>],
+    pal: Palette,
+) {
+    let na = atoms.len()
+    let positions = wrapped.positions.view_of()
+    let baselines = wrapped.line_baselines.view_of()
+    let line_buf = std.bytes.Bytes.new()
+
+    let ai: u64 = 0u64
+    while ai < na {
+        let pos = positions[ai]
+        if pos.skip || pos.line >= baselines.len() {
+            ai = ai + 1u64
+            continue
+        }
+        let x = pos.x
+        let by = baselines[pos.line]
+        let a = atoms[ai]
+        match a.kind {
+            .HardBreak | .Space { .. } => {
+                ai = ai + 1u64
+            }
+            .MathBox { asset_index, scale } => {
+                if asset_index < inline_math_assets.len() {
+                    if inline_math_assets[asset_index] is .Ready { boxed } {
+                        paint_math_items_at(mut v, boxed, inline_math_glyphs, asset_index, x + 2.0, by, scale, pal)
+                    }
+                }
+                ai = ai + 1u64
+            }
+            .FootnoteSup { extra_idx } => {
+                let sup_by = by - fonts.base_pt * 0.36
+                let _ = v.paint_text(extras[extra_idx.to_u64()], ui.PaintText {
+                    at: ui.Rect { x: x + 1.0, y: sup_by - fonts.sup_pt * 1.25, w: a.w + 8.0, h: fonts.sup_pt * 1.8 }
+                    color: pal.accent
+                    font: fonts.sup
+                    trim_cap: true
+                })
+                ai = ai + 1u64
+            }
+            .CodePill { run_idx } => {
+                paint_code_pill(mut v, runs[run_idx.to_u64()].text, x, by, a.w, fonts, pal)
+                ai = ai + 1u64
+            }
+            .MathFallback { extra_idx } => {
+                paint_code_pill(mut v, extras[extra_idx.to_u64()], x, by, a.w, fonts, pal)
+                ai = ai + 1u64
+            }
+            .Word { run_idx: first_run, start: first_s, end: first_e } => {
+                // Coalesce consecutive same-line, same-style `.Word` and `.Space` atoms into
+                // one `v.paint_text` call (zero-copy byte slice in the common same-run case).
+                let line_no = pos.line
+                let grp = word_paint_group(a.style)
+                let last_word = ai
+                let last_word_end = first_e
+                let last_end_x = x + a.w
+                let committed_contig = true
+                let cand_contig = true
+                let prev_end = first_e
+                let first_run_u = first_run.to_u64()
+                let first_rb: [u8] = runs[first_run_u].text
+
+                let scan = ai + 1u64
+                while scan < na {
+                    let sp = positions[scan]
+                    if sp.skip || sp.line != line_no { break }
+                    let sa = atoms[scan]
+                    match sa.kind {
+                        .Space { run_idx: s_run, start: s_s, end: s_e } => {
+                            if cand_contig {
+                                if s_run == first_run
+                                    && s_s == prev_end
+                                    && s_e == s_s + 1u32
+                                    && s_s.to_u64() < first_rb.len()
+                                    && first_rb[s_s.to_u64()] == ' '
+                                {
+                                    prev_end = s_e
+                                } else {
+                                    cand_contig = false
+                                }
+                            }
+                            scan = scan + 1u64
+                        }
+                        .Word { run_idx: w_run, start: w_s, end: w_e } => {
+                            if word_paint_group(sa.style) != grp { break }
+                            if cand_contig {
+                                if w_run == first_run && w_s == prev_end {
+                                    prev_end = w_e
+                                } else {
+                                    cand_contig = false
+                                }
+                            }
+                            committed_contig = cand_contig
+                            last_word = scan
+                            last_word_end = w_e
+                            last_end_x = sp.x + sa.w
+                            scan = scan + 1u64
+                        }
+                        _ => break
+                    }
+                }
+
+                let span_w = last_end_x - x
+                let font = if grp == 1u8 { fonts.bold } else { fonts.reg }
+                let col = if grp == 2u8 {
+                    pal.accent
+                } else if grp == 3u8 {
+                    pal.muted
+                } else {
+                    base_color
+                }
+                let pt_spec = ui.PaintText {
+                    at: ui.Rect { x, y: by - fonts.base_pt * 1.25, w: span_w + 10.0, h: fonts.base_pt * 1.8 }
+                    color: col
+                    font
+                    trim_cap: true
+                }
+                if committed_contig {
+                    let seg: view str = runs[first_run_u].text[first_s.to_u64()..last_word_end.to_u64()]
+                    let _ = v.paint_text(seg, pt_spec)
+                } else {
+                    line_buf.clear()
+                    for k in ai..(last_word + 1u64) {
+                        match atoms[k].kind {
+                            .Word { run_idx, start, end } => {
+                                let rb: [u8] = runs[run_idx.to_u64()].text
+                                line_buf.push_bytes(rb[start.to_u64()..end.to_u64()])
+                            }
+                            .Space { .. } => line_buf.push_byte(' ')
+                            _ => ()
+                        }
+                    }
+                    let _ = v.paint_text(std.text.from_utf8_lossy(line_buf.view_of()), pt_spec)
+                }
+                if grp == 3u8 {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x, y: by - fonts.base_pt * 0.30, w: span_w, h: 1.1 }
+                        fill: pal.muted
+                    })
+                } else if grp == 2u8 {
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect { x, y: by + 1.5, w: span_w, h: 1.0 }
+                        fill: pal.accent
+                    })
+                }
+                ai = last_word + 1u64
+            }
+        }
+    }
+}
+
+priv fn draw_rich_inline_flow(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    runs: [InlineRun],
+    base_pt: f32,
+    base_face: u8,
+    base_color: ui.Color,
+    avail_w: f32,
+    inline_math_assets: [MathAsset],
+    inline_math_glyphs: [Option<PrebakedMathGlyphs>],
+    pal: Palette,
+    clip_st: ui.StyleId,
+) {
+    let max_w = if avail_w < 120.0 { 120.0 } else { avail_w }
+    let mono_pt = if base_pt * 0.88 < 11.0 { 11.0 } else { base_pt * 0.88 }
+    let sup_pt = if base_pt * 0.72 < 10.0 { 10.0 } else { base_pt * 0.72 }
+    let fonts = FlowFonts {
+        reg: ui.Font.sized(base_pt, base_face)
+        bold: ui.Font.sized(base_pt, ui.FACE_BOLD)
+        mono: ui.Font.sized(mono_pt, ui.FACE_MONO)
+        sup: ui.Font.sized(sup_pt, ui.FACE_SEMIBOLD)
+        base_pt
+        mono_pt
+        sup_pt
+        def_asc: base_pt * 0.92
+        def_desc: base_pt * 0.34
+    }
+
+    let (atoms, extras) = tokenize_inline_atoms(mut v, runs, max_w, fonts, inline_math_assets)
+    if atoms.is_empty() { return }
+    let wrapped = wrap_flow_atoms(atoms.view_of(), max_w, fonts)
+
+    v.col(key, ui.Box {
+        style: clip_st
+        w: ui.Sizing.Fixed { pt: max_w }
+        h: ui.Sizing.Fixed { pt: wrapped.box_h }
+    }) { mut v =>
+        paint_flow_atoms(
+            mut v,
+            runs,
+            atoms.view_of(),
+            extras.view_of(),
+            wrapped,
+            fonts,
+            base_color,
+            inline_math_assets,
+            inline_math_glyphs,
+            pal,
+        )
+    }
+}
+
+/// Truncate `s` to fit within `max_w` (appending `…` when clipped), returning `.None`
+/// without allocating when `s` already fits.
+priv fn truncate_text_if_needed(mut v: ui.View<GuiMsg>, s: str, font: ui.Font, max_w: f32) -> Option<(str, f32)> {
+    let budget = if max_w < 24.0 { 24.0 } else { max_w }
+    let full_w = v.measure_text(s, font)
+    if full_w <= budget {
+        return .None
+    }
+    let ell = "…"
+    let ell_w = v.measure_text(ell, font)
+    let target = if budget > ell_w { budget - ell_w } else { 0.0 }
+    let b: [u8] = s
+    let n = b.len()
+
+    let lo: u64 = 0u64
+    let lo_w: f32 = 0.0
+    let hi: u64 = n
+    while lo < hi {
+        let mid_raw = lo + (hi - lo) / 2u64
+        let mid = mid_raw
+        while mid > lo && (b[mid] & 0xC0u8) == 0x80u8 {
+            mid = mid - 1u64
+        }
+        if mid == lo {
+            mid = mid_raw + 1u64
+            while mid < hi && (b[mid] & 0xC0u8) == 0x80u8 {
+                mid = mid + 1u64
+            }
+            if mid >= hi {
+                break
+            }
+        }
+        let w = v.measure_bytes(b[0u64..mid], font)
+        if w <= target {
+            lo = mid
+            lo_w = w
+        } else {
+            hi = mid
+        }
+    }
+
+    let end_b = lo
+    let trimmed = false
+    while end_b > 0u64 && b[end_b - 1u64] == ' ' {
+        end_b = end_b - 1u64
+        trimmed = true
+    }
+    let out = std.bytes.Bytes.with_capacity(end_b + 4u64)
+    if end_b > 0u64 {
+        out.push_bytes(b[0u64..end_b])
+    }
+    out.push_str(ell)
+    let res_w = if !trimmed {
+        lo_w + ell_w
+    } else if end_b == 0u64 {
+        ell_w
+    } else {
+        v.measure_bytes(b[0u64..end_b], font) + ell_w
+    }
+    .Some((out.into_str_lossy(), res_w))
+}
+
+/// Truncate `s` to fit within `max_w` (appending `…` when clipped) and return `(fitted, width)`.
+priv fn truncate_text_to_width(mut v: ui.View<GuiMsg>, s: str, font: ui.Font, max_w: f32) -> (str, f32) {
+    let budget = if max_w < 24.0 { 24.0 } else { max_w }
+    let full_w = v.measure_text(s, font)
+    if full_w <= budget {
+        return (s.clone(), full_w)
+    }
+    match truncate_text_if_needed(mut v, s, font, max_w) {
+        .Some(pair) => move pair
+        .None => (s.clone(), full_w)
+    }
+}
+
+@derive(Copy)
+priv struct WrappedRow {
+    start: u64
+    end: u64
+}
+
+priv fn compute_wrapped_rows(widths: [f32], max_w: f32, gap: f32) -> Vec<WrappedRow> {
+    let n = widths.len()
+    let rows = Vec.new<WrappedRow>()
+    if n == 0u64 {
+        return rows
+    }
+    let cur_x: f32 = 0.0
+    let r0: u64 = 0u64
+    for i in 0u64..n {
+        let iw = widths[i]
+        if cur_x > 0.0 && cur_x + gap + iw > max_w {
+            rows.push(WrappedRow { start: r0, end: i })
+            r0 = i
+            cur_x = iw
+        } else {
+            cur_x = if cur_x > 0.0 { cur_x + gap + iw } else { iw }
+        }
+    }
+    if r0 < n {
+        rows.push(WrappedRow { start: r0, end: n })
+    }
+    rows
+}
+
+priv fn draw_link_pills(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    current_path: str,
+    links: [str],
+    avail_w: f32,
+    styles: DocStyles,
+) {
+    if links.is_empty() { return }
+    let pill_font = ui.Font.sized(11.5, ui.FACE_MEDIUM)
+    let max_w = if avail_w < 120.0 { 120.0 } else { avail_w }
+    let targets = Vec.new<str>()
+    let labels = Vec.new<str>()
+    let widths = Vec.new<f32>()
+    for href in links {
+        if resolve_markdown_link(current_path, href) is .Some(target) {
+            let raw_lbl = "↗ $href"
+            let (fitted, tw) = truncate_text_to_width(mut v, raw_lbl, pill_font, max_w - 22.0)
+            targets.push(move target)
+            labels.push(move fitted)
+            widths.push(tw + 20.0)
+        }
+    }
+    if targets.is_empty() { return }
+    let rows = compute_wrapped_rows(widths.view_of(), max_w, 6.0)
+    v.col(key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 5.0 }) { mut v =>
+        for ri in 0u64..rows.len() {
+            let row = rows[ri]
+            v.row_ix(ri, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
+                for i in row.start..row.end {
+                    let dest = targets[i].clone()
+                    v.action_styled(labels[i], styles.link_pill, GuiMsg.OpenFile { path: move dest })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_fn_ref_pills(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    fn_refs: [u64],
+    fn_section_block: Option<u64>,
+    avail_w: f32,
+    styles: DocStyles,
+) {
+    if fn_refs.is_empty() { return }
+    let .Some(target_bi) = fn_section_block else { return }
+    let pill_font = ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    let max_w = if avail_w < 120.0 { 120.0 } else { avail_w }
+    let labels = Vec.with_capacity<str>(fn_refs.len())
+    let widths = Vec.with_capacity<f32>(fn_refs.len())
+    for i in 0u64..fn_refs.len() {
+        let lbl = "fn ${fn_refs[i]} ↓"
+        let pw = v.measure_text(lbl, pill_font) + 16.0
+        labels.push(move lbl)
+        widths.push(pw)
+    }
+    let rows = compute_wrapped_rows(widths.view_of(), max_w, 5.0)
+    v.col(key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+        for ri in 0u64..rows.len() {
+            let row = rows[ri]
+            v.row_ix(ri, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 5.0 }) { mut v =>
+                for i in row.start..row.end {
+                    v.action_styled(labels[i], styles.fn_pill, GuiMsg.ScrollToBlock { block_index: target_bi })
+                }
+            }
+        }
+    }
+}

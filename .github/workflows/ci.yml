@@ -52,7 +52,7 @@ jobs:
           blood pkg fetch
           blood check
           blood test
-          blood lint doc.blood media.blood mermaid_scene.blood mermaid_layout.blood files.blood gui.blood main.blood bmd_tests.blood bench.blood
+          blood lint bmd
 
       - name: Build and smoke-test binary
         run: |
@@ -61,4 +61,5 @@ jobs:
           ./bmd --version
           ./bmd -t examples/demo.md > /dev/null
           ./bmd -t examples/stress.md > /dev/null
+          ./bmd -t examples/stress-extreme.md > /dev/null
           ./bmd --html examples/stress.md | grep -q "<svg"

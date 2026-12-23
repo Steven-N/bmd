@@ -1,0 +1,136 @@
+namespace bmd
+
+// ============================================================================
+// Desktop Window Event Loop (`ui.app.Runner`)
+// ============================================================================
+
+priv fn sync_main_scroll_spy(mut s: ViewerState, mut r: ui.app.Runner<ui.app.Main, GuiMsg>) {
+    if r.find_slot(ui.app.MAIN) is .Some(sl) {
+        let leased = r.take_slot(sl)
+        if move leased is .Some(lw) {
+            defer r.restore_slot(sl, move lw)
+            if sync_active_heading_from_scroll(mut s, mut lw.session.scene) {
+                lw.session.invalidate()
+            }
+        }
+    }
+}
+
+/// Run the native desktop window using `ui.app.Runner`, uploading local images on demand,
+/// applying Outline jump scrolls, deferring sibling file scans past first paint,
+/// and polling `std.sys.Fs.lstat` on a 250ms timer when live watch is enabled.
+pub fn run_gui(move initial_state: ViewerState) -> u8 needs { ui.WindowHost, std.sys.Fs } {
+    let r = ui.app.Runner.open<ui.app.Main, GuiMsg>()
+    defer r.close()
+    let s = move initial_state
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        let spec = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(1120.0, 780.0)
+                min: .Some(ui.app.Size.new(640.0, 420.0))
+            }
+            theme: if s.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+            capacity: 1024u64
+        }
+        r.sh.window_with(ui.app.MAIN, "bmd — ${s.title}", spec)
+        if s.watch_enabled && !s.current_path.is_empty() {
+            r.sh.every("watch", std.time.millis(250), GuiMsg.WatchTick)
+        }
+        if s.files_pending {
+            r.sh.every("scan", std.time.millis(10), GuiMsg.DiscoverFiles)
+        }
+        if !(s.copied_target is .None) {
+            r.sh.every("copy_clear", std.time.millis(1800), GuiMsg.ClearCopied)
+        }
+        r.reconcile_windows()
+
+        if !opened {
+            if !r.is_open(ui.app.MAIN) {
+                clean = true
+                return 2u8
+            }
+            opened = true
+        }
+
+        if s.images_dirty {
+            if r.find_slot(ui.app.MAIN) is .Some(slot) {
+                let leased = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    sync_gpu_media(mut s, mut lw.sh)
+                }
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() {
+                        sync_main_scroll_spy(mut s, mut r)
+                        break
+                    }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        return 0u8
+                    }
+                    sync_main_scroll_spy(mut s, mut r)
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_viewer(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    handle_gui_msg(mut s, move msg, mut sink)
+                    let clip_opt = std.mem.replace(mut s.pending_clipboard, Option<str>.None)
+                    if clip_opt is .Some(clip_text) {
+                        if slot is .Some(sl) {
+                            let leased = r.take_slot(sl)
+                            if move leased is .Some(lw) {
+                                defer r.restore_slot(sl, move lw)
+                                let _ = lw.sh.clipboard_write(clip_text)
+                            }
+                        }
+                    }
+                    if s.scroll_to_top || !(s.pending_scroll_block is .None) {
+                        if slot is .Some(sl) {
+                            let leased = r.take_slot(sl)
+                            if move leased is .Some(lw) {
+                                defer r.restore_slot(sl, move lw)
+                                if apply_pending_scroll(mut s, mut lw.session.scene) {
+                                    lw.session.invalidate()
+                                }
+                            }
+                        }
+                    }
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}

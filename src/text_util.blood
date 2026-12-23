@@ -1,0 +1,175 @@
+namespace bmd
+
+// ============================================================================
+// Shared Low-Level Text & Byte Utilities
+//   Zero-allocation ASCII predicates/trimmers, fast UTF-8 decoding,
+//   bulk XML/HTML escaping, and bounded UTF-8-safe snippet previews.
+// ============================================================================
+
+@inline
+priv fn ascii_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@inline
+priv fn ascii_is_hws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+@inline
+@overflow(wrap)
+priv fn ascii_trim_bounds(b: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let n = b.len()
+    let end = if hi > n { n } else { hi }
+    let start = if lo > end { end } else { lo }
+    while start < end && ascii_is_ws(b[start]) {
+        start = start + 1u64
+    }
+    while end > start && ascii_is_ws(b[end - 1u64]) {
+        end = end - 1u64
+    }
+    (start, end)
+}
+
+@inline
+@overflow(wrap)
+priv fn ascii_trim_hws_bounds(b: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let n = b.len()
+    let end = if hi > n { n } else { hi }
+    let start = if lo > end { end } else { lo }
+    while start < end && ascii_is_hws(b[start]) {
+        start = start + 1u64
+    }
+    while end > start && ascii_is_hws(b[end - 1u64]) {
+        end = end - 1u64
+    }
+    (start, end)
+}
+
+@inline
+@overflow(wrap)
+priv fn ascii_eq_ci(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0u64..n {
+        let ca = a[i]
+        let cb = b[i]
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+priv fn bytes_to_str_lossy_fast(b: [u8]) -> str {
+    if b.is_empty() {
+        return ""
+    }
+    try {
+        std.text.from_utf8_slice(b)?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str, escape_apos: bool) {
+    let b: [u8] = s
+    let n = b.len()
+    let run_start: u64 = 0u64
+    for i in 0u64..n {
+        let c = b[i]
+        let is_apos = escape_apos && c == '\''
+        if c == '&' || c == '<' || c == '>' || c == '"' || is_apos {
+            if i > run_start {
+                out.push_bytes(b[run_start..i])
+            }
+            if c == '&' {
+                out.push_str("&amp;")
+            } else if c == '<' {
+                out.push_str("&lt;")
+            } else if c == '>' {
+                out.push_str("&gt;")
+            } else if c == '"' {
+                out.push_str("&quot;")
+            } else {
+                out.push_str("&apos;")
+            }
+            run_start = i + 1u64
+        }
+    }
+    if run_start < n {
+        out.push_bytes(b[run_start..n])
+    }
+}
+
+@overflow(wrap)
+priv fn make_snippet_preview(source: str, max_lines: u64, max_chars: u64) -> str {
+    if max_lines == 0u64 || max_chars == 0u64 {
+        return ""
+    }
+    let b: [u8] = source
+    let n = b.len()
+    let cap = if n < max_chars { n } else { max_chars }
+    let out = std.bytes.Bytes.with_capacity(cap + 8u64)
+    let lines: u64 = 0u64
+    let pos: u64 = 0u64
+    let more_lines = false
+    while pos < n {
+        let nl = std.bytes.find_byte(b, pos, n, '\n')
+        let le = if nl > pos && b[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        let nxt = if nl < n { nl + 1u64 } else { n }
+        if lines == 0u64 {
+            let (tlo, thi) = ascii_trim_hws_bounds(b, pos, le)
+            if tlo >= thi {
+                pos = nxt
+                continue
+            }
+        }
+        if lines >= max_lines || out.len() >= max_chars {
+            let (rem_lo, rem_hi) = ascii_trim_bounds(b, pos, n)
+            if rem_lo < rem_hi {
+                more_lines = true
+            }
+            break
+        }
+        if lines > 0u64 {
+            out.push_byte('\n')
+        }
+        let rem = if max_chars > out.len() { max_chars - out.len() } else { 0u64 }
+        let line_len = le - pos
+        if line_len > rem {
+            let take = pos + rem
+            while take > pos && (b[take] & 0xC0u8) == 0x80u8 {
+                take = take - 1u64
+            }
+            out.push_bytes(b[pos..take])
+            out.push_str("…")
+            if nxt < n {
+                let (rem_lo, rem_hi) = ascii_trim_bounds(b, nxt, n)
+                if rem_lo < rem_hi {
+                    more_lines = true
+                }
+            }
+            break
+        }
+        out.push_bytes(b[pos..le])
+        lines = lines + 1u64
+        pos = nxt
+    }
+    if more_lines {
+        out.push_str("\n…")
+    }
+    let view = out.view_of()
+    let end = view.len()
+    while end > 0u64 && ascii_is_ws(view[end - 1u64]) {
+        end = end - 1u64
+    }
+    bytes_to_str_lossy_fast(view[0u64..end])
+}

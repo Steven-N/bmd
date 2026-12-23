@@ -1,0 +1,36 @@
+namespace bmd
+
+// ============================================================================
+// GUI Layout Geometry & Viewport Virtualization Constants
+// ============================================================================
+
+priv const SIDEBAR_W: f32 = 256.0
+priv const SIDEBAR_DIVIDER_W: f32 = 1.0
+priv const SIDEBAR_INNER_W: f32 = 214.0
+priv const DOC_MAX_W: f32 = 840.0
+priv const DOC_MIN_W: f32 = 180.0
+priv const DOC_PAD_X: f32 = 28.0
+priv const DOC_PAD_TOTAL_X: f32 = 56.0
+priv const DOC_BLOCK_GAP: f32 = 7.0
+priv const DOC_BOTTOM_PAD: f32 = 48.0
+priv const HEADER_H: f32 = 46.0
+priv const MAC_TRAFFIC_GUTTER: f32 = 80.0
+priv const MERMAID_DEFAULT_MAX_W: f32 = 780.0
+priv const IMAGE_MAX_W: f32 = 760.0
+priv const MIN_DISPLAY_MATH_SCALE: f32 = 0.38
+priv const MIN_INLINE_MATH_SCALE: f32 = 0.45
+
+// Virtualization window tuning:
+// - Initial realized window (~1,540pt) fits all small docs in full while skipping 80-97% of large docs.
+// - Asymmetric overscan + hysteresis keeps smooth scrolling on pkg/ui's Paint-only fast path.
+priv const INITIAL_VIEW_H: f32 = 820.0
+priv const OVERSCAN_ABOVE: f32 = 360.0
+priv const OVERSCAN_BELOW: f32 = 480.0
+priv const RECENTER_MARGIN: f32 = 180.0
+priv const PROSE_CHUNK_MAX: u64 = 6u64
+priv const OUTLINE_CHUNK_SIZE: u64 = 8u64
+
+@inline
+priv fn inset_width(avail: f32, inset: f32, min_w: f32) -> f32 {
+    if avail > inset + min_w { avail - inset } else { min_w }
+}

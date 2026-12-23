@@ -1,0 +1,967 @@
+namespace bmd
+
+// ============================================================================
+// Headless GUI Interaction, Layout Caliper, Virtualization & Invalidation Tests
+// ============================================================================
+
+test "gui state updates, outline scroll jumps to heading, and deferred file scan populates" {
+    provide { std.sys.Host } {
+        let demo_src = std.sys.Fs.read_text("examples/demo.md")?
+        let initial_files = Vec.new<DocFile>()
+        initial_files.push(DocFile { path: "examples/demo.md", rel: "demo.md", name: "demo.md" })
+        let state = ViewerState.from_source(
+            "demo.md",
+            "examples/demo.md",
+            move demo_src,
+            ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: true },
+            .None,
+            move initial_files,
+        )
+        assert state.doc.headings.len() >= 4u64
+        assert state.mermaid_assets.len() == 1u64
+
+        let (sh, sc) = open_headless_scene(true, 1120.0, 780.0)
+
+        // Deferred scan populates sibling markdown files inside examples/.
+        let cmds = ui.Cmds.new<GuiMsg>()
+        handle_gui_msg(mut state, .DiscoverFiles, mut cmds)
+        assert !state.files_pending
+        assert state.files.len() >= 3u64
+
+        step_viewer(state, mut sh, mut sc)
+
+        let scroll_id = doc_scroll_id()
+        assert sc.scroll_of(scroll_id) == 0.0
+
+        // Click "LaTeX Equations" (heading index 2) in the Outline and verify real scroll movement.
+        let target_block = state.doc.headings[2u64].block_index
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: target_block }, mut cmds)
+        assert apply_pending_scroll(mut state, mut sc)
+        assert sc.scroll_of(scroll_id) > 100.0
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+
+        // Click the last heading ("Shortcuts, Links & Tables") and verify it scrolls further down.
+        let last_h = state.doc.headings[state.doc.headings.len() - 1u64].block_index
+        let before_last = sc.scroll_of(scroll_id)
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: last_h }, mut cmds)
+        assert apply_pending_scroll(mut state, mut sc)
+        assert sc.scroll_of(scroll_id) > before_last
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+
+        // Toggle Light theme and jump back to top heading.
+        handle_gui_msg(mut state, .ToggleTheme, mut cmds)
+        assert !state.dark
+        let top_h = state.doc.headings[0u64].block_index
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: top_h }, mut cmds)
+        let _ = apply_pending_scroll(mut state, mut sc)
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+
+        handle_gui_msg(mut state, .Quit, mut cmds)
+        assert !cmds.is_empty()
+    }
+}
+
+test "stress tests examples/stress.md with 6 mermaid diagrams, 10 latex equations, 9 code blocks, and deep outline jumps" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("examples/stress.md")?
+        let state = make_viewer_state("stress.md", "examples/stress.md", move src, true)
+        assert state.doc.headings.len() >= 25u64
+        assert state.doc.mermaid_count == 6u64
+        assert state.doc.math_count == 10u64
+        assert state.doc.code_count == 9u64
+
+        // Every Mermaid diagram and LaTeX equation must lay out cleanly without errors.
+        ensure_block_assets(mut state, 0u64, state.doc.blocks.len())
+        for ma in state.mermaid_assets {
+            assert ma is .Ready { scene } && !scene.labels.is_empty() && !scene.strokes.is_empty()
+        }
+        for eq in state.math_assets {
+            assert eq is .Ready { boxed } && boxed.width > 10.0 && !boxed.items.is_empty()
+        }
+
+        // Verify headless UI layout, deep Outline jump to the final anchor, and Light theme switch.
+        let (sh, sc) = open_headless_scene(true, 1200.0, 820.0)
+        step_viewer(state, mut sh, mut sc)
+
+        let scroll_id = doc_scroll_id()
+        let cmds = ui.Cmds.new<GuiMsg>()
+        let end_block = state.doc.headings[state.doc.headings.len() - 1u64].block_index
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: end_block }, mut cmds)
+        assert apply_pending_scroll(mut state, mut sc)
+        assert sc.scroll_of(scroll_id) > 2000.0
+
+        handle_gui_msg(mut state, .ToggleTheme, mut cmds)
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+
+        // Verify terminal ANSI and standalone HTML export succeed on the full stress document.
+        let ansi = render_terminal(state.source, 96u64)
+        assert ansi.contains("bmd Stress Test Document")
+        let html = render_html_standalone("stress.md", state.source, true)
+        assert html.contains("<svg")
+    }
+}
+
+test "scroll spy highlights the active heading as the viewport scrolls" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("examples/demo.md")?
+        let state = make_viewer_state("demo.md", "examples/demo.md", move src, true)
+        let (sh, sc) = open_headless_scene(true, 1120.0, 780.0)
+        step_viewer(state, mut sh, mut sc)
+
+        let scroll_id = doc_scroll_id()
+        let first_h = state.doc.headings[0u64].block_index
+        assert state.active_heading_block == .Some(first_h)
+
+        // Simulate manual trackpad/wheel scroll halfway down the document.
+        let _ = sc.eph.scroll_by(scroll_id, 620.0, 4000.0, sc.now_ns)
+        sc.scroll_moved = true
+        step_viewer(state, mut sh, mut sc)
+        let changed = sync_active_heading_from_scroll(mut state, mut sc)
+        assert changed
+        assert state.active_heading_block != .Some(first_h)
+
+        // Scroll all the way back to top -> highlights first heading again.
+        let cur = sc.scroll_of(scroll_id)
+        let _ = sc.eph.scroll_by(scroll_id, 0.0 - cur, 4000.0, sc.now_ns)
+        sc.scroll_moved = true
+        step_viewer(state, mut sh, mut sc)
+        assert sync_active_heading_from_scroll(mut state, mut sc)
+        assert state.active_heading_block == .Some(first_h)
+    }
+}
+
+test "toggles gfm task checkboxes in source and persists to disk via pointer click" {
+    // Pure source-level toggle preserves every surrounding byte verbatim.
+    let s0 = "- [ ] First\n- [x] Second\n- [X] Third\n"
+    let r1 = toggle_task_checkbox_in_source(s0, 3u64)
+    assert r1 is .Some(p1) && p1.0 == "- [x] First\n- [x] Second\n- [X] Third\n" && p1.1 == md.TaskState.Checked
+    let r2 = toggle_task_checkbox_in_source(s0, 15u64)
+    assert r2 is .Some(p2) && p2.0 == "- [ ] First\n- [ ] Second\n- [X] Third\n" && p2.1 == md.TaskState.Unchecked
+    let r3 = toggle_task_checkbox_in_source(s0, 28u64)
+    assert r3 is .Some(p3) && p3.0 == "- [ ] First\n- [x] Second\n- [ ] Third\n" && p3.1 == md.TaskState.Unchecked
+    assert toggle_task_checkbox_in_source(s0, 0u64) is .None
+    assert toggle_task_checkbox_in_source(s0, 1u64) is .None
+    assert toggle_task_checkbox_in_source(s0, 999u64) is .None
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmd_cb_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let md_path = tmp.join("tasks.md")?
+        let initial = "# Tasks\n\n- Top bullet\n  - Nested bullet\n    - Deep bullet\n  - [x] Done item\n  - [ ] Pending item\n\n1. First ordered\n2. Second ordered\n"
+        std.sys.write_text(md_path, initial)?
+
+        let state = ViewerState.from_source(
+            "tasks.md",
+            md_path.clone(),
+            initial.clone(),
+            ViewerOptions { dark: true, watch_enabled: true, defer_file_scan: false },
+            file_stamp(md_path),
+            Vec.new<DocFile>(),
+        )
+
+        // Find the unchecked task block index.
+        let unchecked_bi = Option<u64>.None
+        for bi in 0u64..state.doc.blocks.len() {
+            if state.doc.blocks[bi] is .ListItem { task: .Unchecked, .. } {
+                unchecked_bi = .Some(bi)
+            }
+        }
+        let .Some(target_bi) = unchecked_bi else { assert false }
+
+        let (sh, sc) = open_headless_scene(true, 1120.0, 780.0)
+        step_viewer(state, mut sh, mut sc)
+
+        let cb_id = doc_block_id(target_bi).child("cb_wrap").child("cb")
+        let .Some(cb_rect) = sc.rect_of(cb_id) else { assert false }
+        let cx = cb_rect.x + cb_rect.w * 0.5
+        let cy = cb_rect.y + cb_rect.h * 0.5
+
+        // Click checkbox via real Scene pointer routing -> flips to [x] in memory and on disk.
+        sc.input_with(mut state, ui.Input.Move { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        sc.input_with(mut state, ui.Input.Down { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        sc.input_with(mut state, ui.Input.Up { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+
+        assert state.doc.blocks[target_bi] is .ListItem { task: .Checked, .. }
+        assert state.source.contains("- [x] Pending item")
+        let on_disk = std.sys.Fs.read_text(md_path)?
+        assert on_disk == state.source
+        assert state.stamp == file_stamp(md_path)
+
+        // Click again after stepping -> flips cleanly back to [ ].
+        step_viewer(state, mut sh, mut sc)
+        sc.input_with(mut state, ui.Input.Down { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        sc.input_with(mut state, ui.Input.Up { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        assert state.doc.blocks[target_bi] is .ListItem { task: .Unchecked, .. }
+        assert std.sys.Fs.read_text(md_path)? == initial
+    }
+}
+
+test "sidebar toggle icon button collapses and expands sidebar via pointer click" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("examples/demo.md")?
+        let state = make_viewer_state("demo.md", "examples/demo.md", move src, true)
+        assert state.show_sidebar
+
+        let (sh, sc) = open_headless_scene(true, 1120.0, 780.0)
+        step_viewer(state, mut sh, mut sc)
+
+        // Click collapse toggle icon in sidebar header.
+        let close_id = ui.key("root").child("sidebar").child("sb_hdr").child("sb_toggle")
+        let .Some(cr) = sc.rect_of(close_id) else { assert false }
+        let cx = cr.x + cr.w * 0.5
+        let cy = cr.y + cr.h * 0.5
+        sc.input_with(mut state, ui.Input.Move { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        sc.input_with(mut state, ui.Input.Down { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        sc.input_with(mut state, ui.Input.Up { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        assert !state.show_sidebar
+
+        // Re-step and click expand toggle icon in toolbar.
+        step_viewer(state, mut sh, mut sc)
+        let open_id = ui.key("root").child("workspace").child("toolbar").child("left").child("sb_toggle")
+        let .Some(or) = sc.rect_of(open_id) else { assert false }
+        let ox = or.x + or.w * 0.5
+        let oy = or.y + or.h * 0.5
+        sc.input_with(mut state, ui.Input.Move { x: ox, y: oy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        sc.input_with(mut state, ui.Input.Down { x: ox, y: oy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        sc.input_with(mut state, ui.Input.Up { x: ox, y: oy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        assert state.show_sidebar
+    }
+}
+
+test "outline sidebar auto-scrolls to keep highlighted heading visible when scrolling a long document" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("examples/stress-extreme.md")?
+        let state = make_viewer_state("stress-extreme.md", "examples/stress-extreme.md", move src, true)
+        assert state.doc.headings.len() >= 100u64
+        assert state.sidebar_tab == SidebarTab.Outline
+
+        let (sh, sc) = open_headless_scene(true, 1120.0, 680.0)
+        step_viewer(state, mut sh, mut sc)
+
+        let doc_id = doc_scroll_id()
+        let out_id = ui.key("root").child("sidebar").child("sb_body").child("outline_list")
+        let out_col = out_id.child("outline_col")
+        assert sc.scroll_of(out_id) == 0.0
+
+        // Scroll the document all the way to the bottom so the last heading becomes active.
+        let .Some(doc_r) = sc.rect_of(doc_id) else { assert false }
+        let doc_most = match sc.scroll_range(doc_r.x + 12.0, doc_r.y + 12.0) {
+            .Some(rng) => rng.most
+            .None => 50000.0
+        }
+        assert doc_most > 5000.0
+        let _ = sc.eph.scroll_by(doc_id, doc_most, doc_most, sc.now_ns)
+        sc.scroll_moved = true
+        step_viewer(state, mut sh, mut sc)
+
+        assert sync_active_heading_from_scroll(mut state, mut sc)
+        let last_hi = state.doc.headings.len() - 1u64
+        assert state.active_heading_block == .Some(state.doc.headings[last_hi].block_index)
+        assert sc.scroll_of(out_id) > 1000.0
+
+        // Step layout and verify the highlighted Outline item lies strictly inside the visible sidebar viewport.
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+        let .Some(sr) = sc.rect_of(out_id) else { assert false }
+        let .Some(ir) = sc.rect_of(out_col.child("h$last_hi")) else { assert false }
+        assert ir.y >= sr.y - 1.0 && ir.y + ir.h <= sr.y + sr.h + 1.0
+
+        // Scroll back to the top of the document -> Outline sidebar scrolls back up so heading 0 is visible.
+        let cur_doc = sc.scroll_of(doc_id)
+        let _ = sc.eph.scroll_by(doc_id, 0.0 - cur_doc, doc_most, sc.now_ns)
+        sc.scroll_moved = true
+        step_viewer(state, mut sh, mut sc)
+        assert sync_active_heading_from_scroll(mut state, mut sc)
+        assert state.active_heading_block == .Some(state.doc.headings[0u64].block_index)
+
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+        let .Some(ir0) = sc.rect_of(out_col.child("h0")) else { assert false }
+        assert ir0.y >= sr.y - 1.0 && ir0.y + ir0.h <= sr.y + sr.h + 1.0
+
+        // Switch to Files tab, scroll document down, then switch back to Outline -> deferred sync scrolls sidebar.
+        let cmds = ui.Cmds.new<GuiMsg>()
+        handle_gui_msg(mut state, .SelectTab { tab: .Files }, mut cmds)
+        step_viewer(state, mut sh, mut sc)
+        let _ = sc.eph.scroll_by(doc_id, doc_most, doc_most, sc.now_ns)
+        sc.scroll_moved = true
+        step_viewer(state, mut sh, mut sc)
+        let _ = sync_active_heading_from_scroll(mut state, mut sc)
+        assert state.sync_outline_scroll
+
+        handle_gui_msg(mut state, .SelectTab { tab: .Outline }, mut cmds)
+        step_viewer(state, mut sh, mut sc)
+        assert sync_active_heading_from_scroll(mut state, mut sc)
+        assert !state.sync_outline_scroll
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+        let .Some(ir_after) = sc.rect_of(out_col.child("h$last_hi")) else { assert false }
+        assert ir_after.y >= sr.y - 1.0 && ir_after.y + ir_after.h <= sr.y + sr.h + 1.0
+    }
+}
+
+test "GUI display and inline math stay strictly contained inside card bounds on wide equations and narrow viewports" {
+    let md = r#"$$
+f(z) = \sum_{n=0}^{\infty} a_n (z - z_0)^n = a_0 + a_1(z - z_0) + a_2(z - z_0)^2 + a_3(z - z_0)^3 + a_4(z - z_0)^4 + a_5(z - z_0)^5 + a_6(z - z_0)^6 + a_7(z - z_0)^7 + a_8(z - z_0)^8 + a_9(z - z_0)^9 + a_{10}(z - z_0)^{10} + a_{11}(z - z_0)^{11} + a_{12}(z - z_0)^{12} + \mathrm{O}\!\left((z - z_0)^{13}\right)
+$$
+
+$$
+S = \sum_{k=0}^{42} c_k x^k = c_0 + c_1 x + c_2 x^2 + c_3 x^3 + c_4 x^4 + c_5 x^5 + c_6 x^6 + c_7 x^7 + c_8 x^8 + c_9 x^9 + c_{10} x^{10} + c_{11} x^{11} + c_{12} x^{12} + c_{13} x^{13} + c_{14} x^{14} + c_{15} x^{15} + c_{16} x^{16} + c_{17} x^{17} + c_{18} x^{18} + c_{19} x^{19} + c_{20} x^{20} + c_{21} x^{21} + c_{22} x^{22} + c_{23} x^{23} + c_{24} x^{24} + c_{25} x^{25} + c_{26} x^{26} + c_{27} x^{27} + c_{28} x^{28} + c_{29} x^{29} + c_{30} x^{30} + c_{31} x^{31} + c_{32} x^{32} + c_{33} x^{33} + c_{34} x^{34} + c_{35} x^{35} + c_{36} x^{36} + c_{37} x^{37} + c_{38} x^{38} + c_{39} x^{39} + c_{40} x^{40} + c_{41} x^{41} + c_{42} x^{42}
+$$
+
+$$
+E = mc^2
+$$
+
+Wide inline paragraph: $a_0 + a_1 x + a_2 x^2 + a_3 x^3 + a_4 x^4 + a_5 x^5 + a_6 x^6 + a_7 x^7 + a_8 x^8 + a_9 x^9 + a_{10} x^{10} + a_{11} x^{11} + a_{12} x^{12} + a_{13} x^{13} + a_{14} x^{14}$ end.
+
+```math
+\totallyfakecommand{1}{2}
+```
+"#
+    provide { std.sys.MemFs } {
+        let state = make_viewer_state("math_overflow.md", "", move md, true)
+        assert state.math_assets.len() == 4u64
+        assert state.math_assets[0u64] is .Ready { boxed } && boxed.width > 1200.0
+        assert state.math_assets[1u64] is .Ready { boxed } && boxed.width > 2400.0
+        assert state.math_assets[2u64] is .Ready { boxed } && boxed.width < 120.0
+        assert state.math_assets[3u64] is .Failed { title, message, preview }
+            && title.starts_with("LaTeX") && message.contains("\\totallyfakecommand") && !preview.is_empty()
+
+        let wide_bi = Option<u64>.None
+        let ultra_bi = Option<u64>.None
+        let short_bi = Option<u64>.None
+        let para_bi = Option<u64>.None
+        let err_bi = Option<u64>.None
+        for bi in 0u64..state.doc.blocks.len() {
+            match state.doc.blocks[bi] {
+                .Math { index, .. } => {
+                    if index == 0u64 { wide_bi = .Some(bi) }
+                    else if index == 1u64 { ultra_bi = .Some(bi) }
+                    else if index == 2u64 { short_bi = .Some(bi) }
+                    else if index == 3u64 { err_bi = .Some(bi) }
+                }
+                .Paragraph { .. } => { para_bi = .Some(bi) }
+                _ => ()
+            }
+        }
+        let .Some(b_wide) = wide_bi else { assert false }
+        let .Some(b_ultra) = ultra_bi else { assert false }
+        let .Some(b_short) = short_bi else { assert false }
+        let .Some(b_para) = para_bi else { assert false }
+        let .Some(b_err) = err_bi else { assert false }
+
+        // Test at standard desktop viewport (1120x780 with sidebar) AND narrow viewport (640x780).
+        let (sh, sc) = open_headless_scene(true, 1120.0, 780.0)
+        step_viewer(state, mut sh, mut sc)
+
+        let doc_col = doc_col_id()
+        let .Some(col_r) = sc.rect_of(doc_col) else { assert false }
+
+        let math_bis = [b_wide, b_ultra, b_short]
+        let wide_eq_w_1120: f32 = 0.0
+        for mi in 0u64..math_bis.len() {
+            let card_id = doc_block_id(math_bis[mi])
+            let eq_id = card_id.child("wrap").child("eq")
+            let .Some(cr) = sc.rect_of(card_id) else { assert false }
+            let .Some(er) = sc.rect_of(eq_id) else { assert false }
+            assert cr.w <= col_r.w + 0.5
+            assert er.x >= cr.x + 1.0
+            assert er.x + er.w <= cr.x + cr.w - 1.0
+            assert er.w < cr.w
+            if mi == 0u64 { wide_eq_w_1120 = er.w }
+        }
+
+        // Wide inline math flow stays strictly within doc_col width.
+        let .Some(pr) = sc.rect_of(doc_block_id(b_para).child("p")) else { assert false }
+        assert pr.x >= col_r.x - 0.5 && pr.x + pr.w <= col_r.x + col_r.w + 0.5
+
+        // Structured LaTeX error card renders title, message, and preview inside its card bounds.
+        let err_card_id = doc_block_id(b_err)
+        let .Some(ecr) = sc.rect_of(err_card_id) else { assert false }
+        let .Some(et) = sc.rect_of(err_card_id.child("hdr").child("t")) else { assert false }
+        let .Some(em) = sc.rect_of(err_card_id.child("m")) else { assert false }
+        let .Some(ep) = sc.rect_of(err_card_id.child("pre")) else { assert false }
+        assert et.h > 0.0 && em.h > 0.0 && ep.h > 0.0
+        assert ep.x >= ecr.x && ep.x + ep.w <= ecr.x + ecr.w + 0.5
+
+        // Narrow viewport (640x780): math boxes shrink responsively and remain strictly contained!
+        let sc_narrow = ui.Scene.open<GuiMsg>(512u64, 640.0, 780.0)
+        sc_narrow.prefer(.Instant)
+        step_viewer(state, mut sh, mut sc_narrow)
+        let .Some(col_n) = sc_narrow.rect_of(doc_col) else { assert false }
+        let .Some(cr_n) = sc_narrow.rect_of(doc_block_id(b_wide)) else { assert false }
+        let .Some(er_n) = sc_narrow.rect_of(doc_block_id(b_wide).child("wrap").child("eq")) else { assert false }
+        assert cr_n.w <= col_n.w + 0.5
+        assert er_n.x >= cr_n.x + 1.0 && er_n.x + er_n.w <= cr_n.x + cr_n.w - 1.0
+        assert er_n.w < wide_eq_w_1120 - 100.0
+    }
+}
+
+test "automated validator: long single-line code blocks soft-wrap cleanly without column squishing" {
+    let long_json = "{\"status\":\"ok\",\"items\":[{\"id\":1,\"name\":\"alpha_01\",\"tags\":[\"fast\",\"offline\"]},{\"id\":2,\"name\":\"beta_02\",\"tags\":[\"blood\",\"native\"]},{\"id\":3,\"name\":\"gamma_03\",\"tags\":[\"日本語\",\"🚀\",\"مرحبا\"]},{\"id\":4,\"name\":\"delta_04\",\"nested\":{\"a\":10,\"b\":20,\"c\":30}},{\"id\":5,\"name\":\"epsilon_05\",\"nested\":{\"a\":40,\"b\":50,\"c\":60}},{\"id\":6,\"name\":\"zeta_06\",\"nested\":{\"a\":70,\"b\":80,\"c\":90}},{\"id\":7,\"name\":\"eta_07\",\"nested\":{\"a\":100,\"b\":110,\"c\":120}},{\"id\":8,\"name\":\"theta_08\",\"nested\":{\"a\":130,\"b\":140,\"c\":150}},{\"id\":9,\"name\":\"iota_09\",\"nested\":{\"a\":160,\"b\":170,\"c\":180}},{\"id\":10,\"name\":\"kappa_10\",\"nested\":{\"a\":190,\"b\":200,\"c\":210}},{\"id\":11,\"name\":\"lambda_11\",\"nested\":{\"a\":220,\"b\":230,\"c\":240}},{\"id\":12,\"name\":\"mu_12\",\"nested\":{\"a\":250,\"b\":260,\"c\":270}}]}\n\tindented_tab_line\n"
+    let md = "# Code Wrap Audit\n\n```json\n$long_json```\n"
+    provide { std.sys.MemFs } {
+        let state = make_viewer_state("code_wrap.md", "", move md, true)
+        let code_bi = Option<u64>.None
+        for bi in 0u64..state.doc.blocks.len() {
+            if state.doc.blocks[bi] is .Code { .. } {
+                code_bi = .Some(bi)
+            }
+        }
+        let .Some(cbi) = code_bi else { assert false }
+
+        let (sh, sc) = open_headless_scene(true, 1120.0, 780.0)
+        step_viewer(state, mut sh, mut sc)
+
+        let doc_col = doc_col_id()
+        let card_id = doc_block_id(cbi)
+        let canvas_id = card_id.child("body").child("canvas")
+        let .Some(col_r) = sc.rect_of(doc_col) else { assert false }
+        let .Some(cr) = sc.rect_of(card_id) else { assert false }
+        let .Some(cv) = sc.rect_of(canvas_id) else { assert false }
+
+        assert cr.w <= col_r.w + 0.5
+        assert cv.x >= cr.x + 1.0 && cv.x + cv.w <= cr.x + cr.w - 1.0
+        // ~760 bytes + tab line at ~750pt width wraps into ~9-16 visual lines (never 1 line, never 200+ column rain).
+        assert cv.h >= 110.0 && cv.h <= 460.0
+
+        // Narrow viewport (640x780) wraps into strictly more lines while staying inside column bounds.
+        let sc_n = ui.Scene.open<GuiMsg>(512u64, 640.0, 780.0)
+        sc_n.prefer(.Instant)
+        step_viewer(state, mut sh, mut sc_n)
+        let .Some(col_n) = sc_n.rect_of(doc_col) else { assert false }
+        let .Some(cr_n) = sc_n.rect_of(card_id) else { assert false }
+        let .Some(cv_n) = sc_n.rect_of(canvas_id) else { assert false }
+        assert cr_n.w <= col_n.w + 0.5
+        assert cv_n.x >= cr_n.x + 1.0 && cv_n.x + cv_n.w <= cr_n.x + cr_n.w - 1.0
+        assert cv_n.h > cv.h + 38.0
+        assert cv_n.h <= 900.0
+    }
+
+    // Also audit the real Section 6.8 800+ char minified JSON block in examples/stress-extreme.md.
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("examples/stress-extreme.md")?
+        let state = make_viewer_state("stress-extreme.md", "examples/stress-extreme.md", move src, true)
+        let json_bi = Option<u64>.None
+        for bi in 0u64..state.doc.blocks.len() {
+            if state.doc.blocks[bi] is .Code { lang, raw, .. } {
+                if lang == "json" && raw.len() > 700u64 {
+                    json_bi = .Some(bi)
+                }
+            }
+        }
+        let .Some(jbi) = json_bi else { assert false }
+
+        let (sh, sc) = open_headless_scene(true, 1120.0, 780.0)
+        step_viewer(state, mut sh, mut sc)
+
+        // Jump to the virtualized Section 6.8 JSON block so it materializes & lexes on demand.
+        let cmds = ui.Cmds.new<GuiMsg>()
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: jbi }, mut cmds)
+        assert apply_pending_scroll(mut state, mut sc)
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+
+        let doc_col = doc_col_id()
+        let card_id = doc_block_id(jbi)
+        let canvas_id = card_id.child("body").child("canvas")
+        let .Some(col_r) = sc.rect_of(doc_col) else { assert false }
+        let .Some(cr) = sc.rect_of(card_id) else { assert false }
+        let .Some(cv) = sc.rect_of(canvas_id) else { assert false }
+        assert cr.w <= col_r.w + 0.5
+        assert cv.x >= cr.x + 1.0 && cv.x + cv.w <= cr.x + cr.w - 1.0
+        assert cv.h >= 120.0 && cv.h <= 460.0
+    }
+}
+
+test "automated validator: local SVG assets render with zero edge cutoff bleed" {
+    provide { std.sys.Host } {
+        let bg_dark = svg.Rgba8 { r: 22u8, g: 27u8, b: 34u8, a: 255u8 }
+        let bg_light = svg.Rgba8 { r: 248u8, g: 250u8, b: 252u8, a: 255u8 }
+        let bgs = [bg_dark, bg_light]
+
+        let complex_raw = std.sys.Fs.read("examples/assets/svg-complex.svg")?
+        for bi in 0u64..bgs.len() {
+            let bg = bgs[bi]
+            let surf = svg.render_with_background(complex_raw.view_of(), 0u64, 0u64, bg)?
+            assert surf.width == 320u64 && surf.height == 140u64
+            let px = surf.pixels.view_of()
+            assert px.len() == surf.width * surf.height * 4u64
+
+            // Entire 1px outer perimeter ring must match background (no Bézier/stroke clipped at viewBox edge).
+            for x in 0u64..surf.width {
+                let top_off = x * 4u64
+                let bot_off = ((surf.height - 1u64) * surf.width + x) * 4u64
+                assert pixel_matches_bg(px, top_off, bg)
+                assert pixel_matches_bg(px, bot_off, bg)
+            }
+            for y in 0u64..surf.height {
+                let left_off = (y * surf.width) * 4u64
+                let right_off = (y * surf.width + surf.width - 1u64) * 4u64
+                assert pixel_matches_bg(px, left_off, bg)
+                assert pixel_matches_bg(px, right_off, bg)
+            }
+
+            // Interior must contain substantial non-background drawn artwork.
+            let drawn_px: u64 = 0u64
+            for y in 1u64..(surf.height - 1u64) {
+                for x in 1u64..(surf.width - 1u64) {
+                    let off = (y * surf.width + x) * 4u64
+                    if !pixel_matches_bg(px, off, bg) {
+                        drawn_px = drawn_px + 1u64
+                    }
+                }
+            }
+            assert drawn_px > 500u64
+        }
+
+        // Badge asset also decodes cleanly with visible interior pixels.
+        let badge_raw = std.sys.Fs.read("examples/assets/vector-badge.svg")?
+        let bsurf = svg.render_with_background(badge_raw.view_of(), 0u64, 0u64, bg_dark)?
+        assert bsurf.width == 148u64 && bsurf.height == 28u64
+        assert bsurf.pixels.len() == bsurf.width * bsurf.height * 4u64
+    }
+}
+
+test "automated validator: copy buttons work on frontmatter, code, latex, mermaid, and diagnostic cards" {
+    let md = r#"---
+title: Copy Audit
+owner: bmd
+---
+
+# Copy Test
+
+```blood
+fn hi() -> i32 { 42 }
+```
+
+$$
+E = mc^2
+$$
+
+```mermaid
+flowchart LR
+  A[Start] --> B[End]
+```
+
+```math
+\unknowncopycmd{1}
+```
+"#
+    provide { std.sys.MemFs } {
+        let state = make_viewer_state("copy_audit.md", "", move md, true)
+        let code_bi = Option<u64>.None
+        let math_bi = Option<u64>.None
+        let mmd_bi = Option<u64>.None
+        let err_bi = Option<u64>.None
+        for bi in 0u64..state.doc.blocks.len() {
+            match state.doc.blocks[bi] {
+                .Code { .. } => code_bi = .Some(bi)
+                .Math { index, .. } => {
+                    if index == 0u64 { math_bi = .Some(bi) }
+                    else if index == 1u64 { err_bi = .Some(bi) }
+                }
+                .Mermaid { .. } => mmd_bi = .Some(bi)
+                _ => ()
+            }
+        }
+        let .Some(b_code) = code_bi else { assert false }
+        let .Some(b_math) = math_bi else { assert false }
+        let .Some(b_mmd) = mmd_bi else { assert false }
+        let .Some(b_err) = err_bi else { assert false }
+
+        let (sh, sc) = open_headless_scene(true, 1120.0, 1600.0)
+        step_viewer(state, mut sh, mut sc)
+
+        let fm_id = doc_frontmatter_id()
+        let card_ids = [
+            fm_id,
+            doc_block_id(b_code),
+            doc_block_id(b_math),
+            doc_block_id(b_mmd),
+            doc_block_id(b_err),
+        ]
+        let target_ids = [
+            fm_id.child("hdr_row").child("copy"),
+            doc_block_id(b_code).child("hdr").child("hdr_r").child("copy"),
+            doc_block_id(b_math).child("hdr").child("copy"),
+            doc_block_id(b_mmd).child("hdr").child("copy"),
+            doc_block_id(b_err).child("hdr").child("copy"),
+        ]
+        let expected_targets = [
+            CopyTarget.Frontmatter,
+            CopyTarget.Code { top_block: b_code, code_index: 0u64 },
+            CopyTarget.Math { top_block: b_math, index: 0u64 },
+            CopyTarget.Mermaid { top_block: b_mmd, index: 0u64 },
+            CopyTarget.Math { top_block: b_err, index: 1u64 },
+        ]
+        let expected_needles = [
+            "title: Copy Audit",
+            "fn hi() -> i32 { 42 }",
+            "E = mc^2",
+            "A[Start] --> B[End]",
+            "\\unknowncopycmd{1}",
+        ]
+
+        // Hovering a Copy button must never shift card geometry (layout invariance check).
+        let snap_before = ui.snapshot_rects(sc, card_ids)
+        let .Some(hr) = sc.rect_of(target_ids[1u64]) else { assert false }
+        sc.input_with(mut state, ui.Input.Move { x: hr.x + hr.w * 0.5, y: hr.y + hr.h * 0.5 }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        step_viewer(state, mut sh, mut sc)
+        let snap_after = ui.snapshot_rects(sc, card_ids)
+        let inv_findings = Vec.new<ui.LayoutFinding>()
+        ui.lint_layout_invariance(snap_before.view_of(), snap_after.view_of(), 0.25, mut inv_findings)
+        assert inv_findings.is_empty()
+
+        for ti in 0u64..target_ids.len() {
+            let .Some(r) = sc.rect_of(target_ids[ti]) else { assert false }
+            assert r.w >= 24.0 && r.h >= 16.0
+            let cx = r.x + r.w * 0.5
+            let cy = r.y + r.h * 0.5
+            sc.input_with(mut state, ui.Input.Move { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+                let cmds = move c
+                handle_gui_msg(mut s, move m, mut cmds)
+                move cmds
+            }
+            sc.input_with(mut state, ui.Input.Down { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+                let cmds = move c
+                handle_gui_msg(mut s, move m, mut cmds)
+                move cmds
+            }
+            sc.input_with(mut state, ui.Input.Up { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+                let cmds = move c
+                handle_gui_msg(mut s, move m, mut cmds)
+                move cmds
+            }
+            assert state.copied_target == .Some(expected_targets[ti])
+            assert state.last_copied_text.contains(expected_needles[ti])
+            assert state.pending_clipboard is .Some(p) && p == state.last_copied_text
+            state.pending_clipboard = .None
+            step_viewer(state, mut sh, mut sc)
+        }
+
+        // ClearCopied timer resets button feedback cleanly.
+        let cmds = ui.Cmds.new<GuiMsg>()
+        handle_gui_msg(mut state, .ClearCopied, mut cmds)
+        assert state.copied_target is .None
+        step_viewer(state, mut sh, mut sc)
+    }
+}
+
+test "automated validator: pkg/ui caliper layout linter across documents, themes, and viewports" {
+    provide { std.sys.Host } {
+        let paths = ["examples/demo.md", "examples/stress.md", "examples/stress-extreme.md"]
+        let widths: [f32; 2] = [1120.0, 640.0]
+        let themes = [true, false]
+
+        let total_bad: u64 = 0u64
+        for pi in 0u64..paths.len() {
+            let src = std.sys.Fs.read_text(paths[pi])?
+            for ti in 0u64..themes.len() {
+                let dark = themes[ti]
+                let ui_theme = if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+                let state = make_viewer_state(paths[pi].clone(), paths[pi].clone(), src.clone(), dark)
+                let sh = ui.Window.headless(ui_theme)
+                for wi in 0u64..widths.len() {
+                    let sc = ui.Scene.open<GuiMsg>(512u64, widths[wi], 780.0)
+                    sc.prefer(.Instant)
+                    step_viewer(state, mut sh, mut sc)
+                    let cfg = ui.LayoutLintConfig {
+                        theme: ui_theme
+                        check_viewport_read: false
+                        check_text_below_6pt: true
+                        flags: ui.LINT_REDUNDANT_OVERDRAW
+                    }
+                    let findings = ui.lint_layout(sc, cfg)
+                    for fi in 0u64..findings.len() {
+                        let f = findings[fi]
+                        if total_bad < 40u64 {
+                            std.sys.Stdio.eprintln("[layout_lint ${paths[pi]} dark=$dark w=${widths[wi]}] ${f.rule.slug()}: ${f.detail} (node=${f.node}, measured=${f.measured}, limit=${f.limit}, rect=${f.rect.x},${f.rect.y},${f.rect.w}x${f.rect.h})")
+                        }
+                        total_bad = total_bad + 1u64
+                    }
+                    let contrast_out = Vec.new<ui.LayoutFinding>()
+                    ui.lint_contrast(sc, ui.ContrastConfig { theme: ui_theme, min_text: 4.5, min_ui: 3.0 }, mut contrast_out)
+                    for ci in 0u64..contrast_out.len() {
+                        let f = contrast_out[ci]
+                        if total_bad < 40u64 {
+                            std.sys.Stdio.eprintln("[contrast ${paths[pi]} dark=$dark w=${widths[wi]}] ${f.rule.slug()}: ${f.detail} (node=${f.node}, ratio=${f.measured}, min=${f.limit}, rect=${f.rect.x},${f.rect.y},${f.rect.w}x${f.rect.h})")
+                        }
+                        total_bad = total_bad + 1u64
+                    }
+                }
+            }
+        }
+        assert total_bad == 0u64
+    }
+}
+
+test "perf invariant: lazy off-screen asset materialization and virtual viewport scrolling" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("examples/stress-extreme.md")?
+        let state = make_viewer_state("stress-extreme.md", "examples/stress-extreme.md", move src, true)
+        let (sh, sc) = open_headless_scene(true, 1120.0, 780.0)
+        step_viewer(state, mut sh, mut sc)
+
+        // Frame 1 only realizes a leading chunk window rather than the entire document.
+        assert state.vis_chunk_first == 0u64
+        assert state.vis_chunk_end < state.doc_chunks.len()
+
+        // Far-off-screen Mermaid, Math, and Code assets MUST remain unmaterialized after Frame 1.
+        let pending_mmd: u64 = 0u64
+        for i in 0u64..state.mermaid_assets.len() {
+            if state.mermaid_assets[i] is .Pending { pending_mmd = pending_mmd + 1u64 }
+        }
+        let pending_math: u64 = 0u64
+        for i in 0u64..state.math_assets.len() {
+            if state.math_assets[i] is .Pending { pending_math = pending_math + 1u64 }
+        }
+        let unlexed_code: u64 = 0u64
+        for i in 0u64..state.code_highlights.len() {
+            if state.code_highlights[i] is .None { unlexed_code = unlexed_code + 1u64 }
+        }
+        assert pending_mmd > 0u64
+        assert pending_math > 0u64
+        assert unlexed_code > 0u64
+
+        // Locate deep off-screen Mermaid, valid Math, intentional error Math, and Code blocks.
+        let last_mmd_bi = Option<u64>.None
+        let last_mmd_idx: u64 = 0u64
+        let deep_valid_math_bi = Option<u64>.None
+        let deep_valid_math_idx: u64 = 0u64
+        let last_math_bi = Option<u64>.None
+        let last_math_idx: u64 = 0u64
+        let last_code_bi = Option<u64>.None
+        let last_code_idx: u64 = 0u64
+        for bi in 0u64..state.doc.blocks.len() {
+            match state.doc.blocks[bi] {
+                .Mermaid { index, .. } => {
+                    last_mmd_bi = .Some(bi)
+                    last_mmd_idx = index
+                }
+                .Math { index, .. } => {
+                    if index == 20u64 {
+                        deep_valid_math_bi = .Some(bi)
+                        deep_valid_math_idx = index
+                    }
+                    last_math_bi = .Some(bi)
+                    last_math_idx = index
+                }
+                .Code { index, .. } => {
+                    last_code_bi = .Some(bi)
+                    last_code_idx = index
+                }
+                _ => ()
+            }
+        }
+        let .Some(b_mmd) = last_mmd_bi else { assert false }
+        let .Some(b_valid_math) = deep_valid_math_bi else { assert false }
+        let .Some(b_err_math) = last_math_bi else { assert false }
+        let .Some(b_code) = last_code_bi else { assert false }
+
+        assert state.mermaid_assets[last_mmd_idx] is .Pending
+        assert state.math_assets[deep_valid_math_idx] is .Pending
+        assert state.math_assets[last_math_idx] is .Pending
+        assert state.code_highlights[last_code_idx] is .None
+
+        // Jump to each deep asset -> materializes on demand and passes ui.lint_layout!
+        let cmds = ui.Cmds.new<GuiMsg>()
+        let lint_cfg = ui.LayoutLintConfig {
+            theme: ui.tokens.Theme.Dark
+            check_viewport_read: false
+            check_text_below_6pt: true
+            flags: ui.LINT_REDUNDANT_OVERDRAW
+        }
+
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: b_mmd }, mut cmds)
+        assert apply_pending_scroll(mut state, mut sc)
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+        assert !(state.mermaid_assets[last_mmd_idx] is .Pending)
+        assert ui.lint_layout(sc, lint_cfg).is_empty()
+
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: b_valid_math }, mut cmds)
+        assert apply_pending_scroll(mut state, mut sc)
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+        assert state.math_assets[deep_valid_math_idx] is .Ready { .. }
+        assert state.math_glyphs[deep_valid_math_idx] is .Some(_)
+
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: b_err_math }, mut cmds)
+        assert apply_pending_scroll(mut state, mut sc)
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+        assert state.math_assets[last_math_idx] is .Failed { .. }
+
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: b_code }, mut cmds)
+        assert apply_pending_scroll(mut state, mut sc)
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+        assert state.code_highlights[last_code_idx] is .Some(_)
+
+        // Jump to the very bottom of the document -> virtual window slides to tail and passes caliper lint.
+        let bottom_bi = state.doc.headings[state.doc.headings.len() - 1u64].block_index
+        handle_gui_msg(mut state, .ScrollToBlock { block_index: bottom_bi }, mut cmds)
+        assert apply_pending_scroll(mut state, mut sc)
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+        assert state.vis_chunk_first > 0u64
+        assert state.vis_chunk_end == state.doc_chunks.len()
+        assert ui.lint_layout(sc, lint_cfg).is_empty()
+    }
+}
+
+test "perf invariant: CopyBlock, ClearCopied, and ToggleTask bump only affected chunk without bumping doc_rev" {
+    let md = r#"---
+title: Fine-Grained Invalidation
+---
+
+# Top Heading
+
+- [ ] First task item
+- [x] Second task item
+
+```blood
+pub fn answer() -> i32 { 42 }
+```
+
+$$
+E = mc^2
+$$
+
+```mermaid
+flowchart LR
+  A --> B
+```
+
+Trailing prose chunk after interactive cards.
+"#
+    provide { std.sys.MemFs } {
+        let state = make_viewer_state("inval.md", "", move md, true)
+        let (sh, sc) = open_headless_scene(true, 1120.0, 900.0)
+        step_viewer(state, mut sh, mut sc)
+
+        let task_bi = Option<u64>.None
+        let code_bi = Option<u64>.None
+        let math_bi = Option<u64>.None
+        for bi in 0u64..state.doc.blocks.len() {
+            match state.doc.blocks[bi] {
+                .ListItem { task: .Unchecked, .. } => task_bi = .Some(bi)
+                .Code { .. } => code_bi = .Some(bi)
+                .Math { .. } => math_bi = .Some(bi)
+                _ => ()
+            }
+        }
+        let .Some(b_task) = task_bi else { assert false }
+        let .Some(b_code) = code_bi else { assert false }
+        let .Some(b_math) = math_bi else { assert false }
+
+        let nc = state.chunk_revs.len()
+        assert nc >= 5u64
+        let task_ci = state.block_to_chunk[b_task]
+        let code_ci = state.block_to_chunk[b_code]
+        let math_ci = state.block_to_chunk[b_math]
+        assert task_ci != code_ci && code_ci != math_ci && task_ci != math_ci
+
+        let doc_rev0 = state.doc_rev
+        let fm_rev0 = state.fm_rev
+        let expected_revs = Vec.with_capacity<u64>(nc)
+        for ci in 0u64..nc { expected_revs.push(state.chunk_revs[ci]) }
+
+        let cmds = ui.Cmds.new<GuiMsg>()
+
+        // 1. CopyBlock(Frontmatter) bumps ONLY fm_rev, never doc_rev or any chunk_revs.
+        handle_gui_msg(mut state, .CopyBlock { target: .Frontmatter }, mut cmds)
+        assert state.doc_rev == doc_rev0
+        assert state.fm_rev == fm_rev0 + 1u64
+        for ci in 0u64..nc { assert state.chunk_revs[ci] == expected_revs[ci] }
+        step_viewer(state, mut sh, mut sc)
+
+        // 2. CopyBlock(Code) clears Frontmatter badge (+1 fm_rev) and bumps ONLY code_ci.
+        handle_gui_msg(mut state, .CopyBlock { target: .Code { top_block: b_code, code_index: 0u64 } }, mut cmds)
+        expected_revs[code_ci] = expected_revs[code_ci] + 1u64
+        assert state.doc_rev == doc_rev0
+        assert state.fm_rev == fm_rev0 + 2u64
+        for ci in 0u64..nc { assert state.chunk_revs[ci] == expected_revs[ci] }
+        step_viewer(state, mut sh, mut sc)
+
+        // 3. CopyBlock(Math) clears previous Code badge (+1 code_ci) and bumps ONLY math_ci; sibling chunks untouched.
+        handle_gui_msg(mut state, .CopyBlock { target: .Math { top_block: b_math, index: 0u64 } }, mut cmds)
+        expected_revs[code_ci] = expected_revs[code_ci] + 1u64
+        expected_revs[math_ci] = expected_revs[math_ci] + 1u64
+        assert state.doc_rev == doc_rev0
+        assert state.fm_rev == fm_rev0 + 2u64
+        for ci in 0u64..nc { assert state.chunk_revs[ci] == expected_revs[ci] }
+        step_viewer(state, mut sh, mut sc)
+
+        // 4. ClearCopied bumps ONLY math_ci, never doc_rev or sibling chunks.
+        handle_gui_msg(mut state, .ClearCopied, mut cmds)
+        expected_revs[math_ci] = expected_revs[math_ci] + 1u64
+        assert state.doc_rev == doc_rev0
+        assert state.fm_rev == fm_rev0 + 2u64
+        for ci in 0u64..nc { assert state.chunk_revs[ci] == expected_revs[ci] }
+        step_viewer(state, mut sh, mut sc)
+
+        // 5. ToggleTask bumps ONLY task_ci, never doc_rev, fm_rev, or sibling chunks.
+        handle_gui_msg(mut state, .ToggleTask { block_index: b_task }, mut cmds)
+        expected_revs[task_ci] = expected_revs[task_ci] + 1u64
+        assert state.doc_rev == doc_rev0
+        assert state.fm_rev == fm_rev0 + 2u64
+        assert state.doc.blocks[b_task] is .ListItem { task: .Checked, .. }
+        for ci in 0u64..nc { assert state.chunk_revs[ci] == expected_revs[ci] }
+        step_viewer(state, mut sh, mut sc)
+    }
+}

@@ -1,0 +1,119 @@
+namespace bmd
+
+// ============================================================================
+// Parsed Markdown Document Model
+//   Block AST, rich inline runs, inline math specs, syntax-highlighted code
+//   (both per-line `CodeLine` and flat zero-per-line-alloc `FlatCodeHighlight`),
+//   tables, headings, and resolved footnotes.
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum InlineStyle {
+    Plain
+    Bold
+    Italic
+    BoldItalic
+    Code
+    Strike
+    Link
+    Math
+    FootnoteRef
+}
+
+pub struct InlineRun {
+    pub text: str
+    pub style: InlineStyle
+    pub href: str
+    pub math_index: Option<u64>
+    pub fn_num: Option<u64>
+}
+
+pub struct InlineMathSpec {
+    pub source: str
+    pub font_size: f32
+    pub display: bool
+}
+
+@derive(Copy)
+pub struct StyledSpan {
+    pub start: u64
+    pub end: u64
+    pub tone: syntax.Tone
+}
+
+pub struct CodeLine {
+    pub spans: Vec<StyledSpan>
+}
+
+@derive(Copy)
+pub struct FlatCodeSpan {
+    pub start: u32
+    pub end: u32
+    pub tone: syntax.Tone
+}
+
+pub struct FlatCodeHighlight {
+    pub spans: Vec<FlatCodeSpan>
+    /// Prefix-sum span offsets of length `line_count + 1`.
+    /// Line `li` owns `spans[line_offsets[li].to_u64()..line_offsets[li + 1u64].to_u64()]`.
+    pub line_offsets: Vec<u32>
+}
+
+pub struct TableCell {
+    pub text: str
+    pub align: md.Align
+}
+
+pub struct TableRow {
+    pub cells: Vec<TableCell>
+}
+
+pub struct HeadingEntry {
+    pub level: u64
+    pub title: str
+    pub block_index: u64
+}
+
+pub struct FootnoteDocItem {
+    pub number: u64
+    pub label: str
+    pub ref_count: u64
+    pub blocks: Vec<DocBlock>
+    pub origin_blocks: Vec<u64>
+}
+
+pub enum DocBlock {
+    Heading { level: u64, text: str, runs: Vec<InlineRun>, footnote_refs: Vec<u64> }
+    Paragraph { text: str, runs: Vec<InlineRun>, links: Vec<str>, footnote_refs: Vec<u64>, quote_depth: u64 }
+    ListItem {
+        depth: u64
+        ordered: bool
+        ordinal: u64
+        task: md.TaskState
+        checkbox_byte: Option<u64>
+        text: str
+        runs: Vec<InlineRun>
+        links: Vec<str>
+        footnote_refs: Vec<u64>
+    }
+    Alert { kind: AlertKind, blocks: Vec<DocBlock> }
+    Footnotes { items: Vec<FootnoteDocItem> }
+    Code { index: u64, lang: str, raw: str, lines: Vec<CodeLine> }
+    Mermaid { index: u64, source: str }
+    Math { index: u64, source: str }
+    Image { index: u64, alt: str, dest: str }
+    Table { headers: Vec<TableCell>, rows: Vec<TableRow> }
+    Rule
+}
+
+pub struct Document {
+    pub blocks: Vec<DocBlock>
+    pub headings: Vec<HeadingEntry>
+    pub frontmatter: Option<Frontmatter>
+    pub inline_math: Vec<InlineMathSpec>
+    pub footnote_section_block: Option<u64>
+    pub mermaid_count: u64
+    pub math_count: u64
+    pub image_count: u64
+    pub code_count: u64
+}

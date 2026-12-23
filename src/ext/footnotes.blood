@@ -1,0 +1,512 @@
+namespace bmd
+
+// ============================================================================
+// GFM Footnotes (`[^label]` & `[^label]: ...`)
+//   BFS reading-order renumbering, cycle-safe expansion, unused def pruning,
+//   lazy buffer allocation (zero-copy when definitions only appear in code),
+//   and XSS-safe HTML id/href percent escaping.
+// ============================================================================
+
+priv const MAX_FOOTNOTE_LABEL_LEN: u64 = 1000u64
+priv const MAX_FOOTNOTE_DEFS: u64 = 4096u64
+
+priv struct ResolvedFootnote {
+    priv number: u64
+    priv label: str
+    priv body: str
+    priv ref_count: u64
+}
+
+priv struct FootnoteResult {
+    priv has_footnotes: bool
+    priv clean_body: Option<str>
+    priv footnotes: Vec<ResolvedFootnote>
+}
+
+priv struct RawFootnoteDef {
+    priv label: str
+    priv body: str
+    priv number: u64
+    priv ref_count: u64
+}
+
+@inline
+priv fn is_valid_fn_label_byte(c: u8) -> bool {
+    c != ']' && c != '[' && c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != 0u8
+}
+
+/// Strip exactly 4 leading indent columns (tab-stop 4) into `out`.
+@overflow(wrap)
+priv fn push_dedent4_line(mut out: std.bytes.Bytes, b: [u8], lo: u64, hi: u64) {
+    let cols: u64 = 0u64
+    let i = lo
+    while i < hi && cols < 4u64 {
+        let c = b[i]
+        if c == ' ' {
+            cols = cols + 1u64
+            i = i + 1u64
+        } else if c == '\t' {
+            let next_cols = cols + (4u64 - (cols & 3u64))
+            i = i + 1u64
+            if next_cols > 4u64 {
+                let rem = next_cols - 4u64
+                for _ in 0u64..rem { out.push_byte(' ') }
+            }
+            cols = next_cols
+        } else {
+            break
+        }
+    }
+    if i < hi {
+        out.push_bytes(b[i..hi])
+    }
+    out.push_byte('\n')
+}
+
+/// Match `[^label]:[ \t]*` at byte offset `at` (already checked `indent < 4`).
+/// Returns `(label_lo, label_hi, after_colon_ws)`.
+@overflow(wrap)
+priv fn match_fn_def_opener(b: [u8], at: u64, line_end: u64) -> Option<(u64, u64, u64)> {
+    if line_end - at < 5u64 || b[at] != '[' || b[at + 1u64] != '^' {
+        return .None
+    }
+    let llo = at + 2u64
+    let i = llo
+    while i < line_end && i - llo <= MAX_FOOTNOTE_LABEL_LEN {
+        let c = b[i]
+        if c == ']' {
+            if i == llo || i + 1u64 >= line_end || b[i + 1u64] != ':' {
+                return .None
+            }
+            let after = i + 2u64
+            while after < line_end && ascii_is_hws(b[after]) {
+                after = after + 1u64
+            }
+            return .Some((llo, i, after))
+        }
+        if !is_valid_fn_label_byte(c) {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// True if line at `at` starts a new CommonMark block that terminates lazy continuation.
+@overflow(wrap)
+priv fn starts_interrupting_block(b: [u8], at: u64, line_end: u64) -> bool {
+    if at >= line_end { return false }
+    let c = b[at]
+    if c == '#' || c == '>' { return true }
+    if match_fence_open(b, at, line_end) is .Some(_) { return true }
+    if match_fn_def_opener(b, at, line_end) is .Some(_) { return true }
+    if (c == '-' || c == '*' || c == '+') && (at + 1u64 == line_end || ascii_is_hws(b[at + 1u64])) {
+        return true
+    }
+    // Thematic break (`---`, `***`, `___`)
+    if c == '-' || c == '*' || c == '_' {
+        let cnt: u64 = 0u64
+        let ok = for k in at..line_end {
+            if b[k] == c { cnt = cnt + 1u64 }
+            else if !ascii_is_hws(b[k]) { break false }
+        } else {
+            true
+        }
+        if ok && cnt >= 3u64 { return true }
+    }
+    // Ordered list marker `1. ` / `1) `
+    if ext_is_digit(c) {
+        let k = at
+        while k < line_end && k - at < 9u64 && ext_is_digit(b[k]) { k = k + 1u64 }
+        if k < line_end && (b[k] == '.' || b[k] == ')') && (k + 1u64 == line_end || ascii_is_hws(b[k + 1u64])) {
+            return true
+        }
+    }
+    false
+}
+
+/// Rewrite inline `[^label]` references in `src` (skipping fenced/indented code, code spans,
+/// backslash escapes, HTML tags/autolinks, and link destinations) using `defs` & BFS `order`.
+@overflow(wrap)
+priv fn rewrite_fn_refs_in_text(
+    src: str,
+    def_map: Map<str, u64>,
+    mut defs: Vec<RawFootnoteDef>,
+    mut order: Vec<u64>,
+    for_ansi_plain: bool,
+) -> (str, bool) {
+    let b: [u8] = src
+    let n = b.len()
+    if !has_footnote_marker_bytes(b) {
+        return (src.clone(), false)
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 64u64)
+    let matched_any = false
+    let in_fence = false
+    let fch: u8 = 0u8
+    let flen: u64 = 0u64
+    let prev_blank = true
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let (le, nxt) = ext_scan_line(b, pos)
+        let (cols, first_nb) = count_indent_cols(b, pos, le)
+        let is_blank = first_nb >= le
+
+        if in_fence {
+            out.push_bytes(b[pos..nxt])
+            if cols < 4u64 && is_fence_close(b, first_nb, le, fch, flen) {
+                in_fence = false
+            }
+            prev_blank = false
+            pos = nxt
+            continue
+        }
+        if cols < 4u64 {
+            if match_fence_open(b, first_nb, le) is .Some((ch, fl)) {
+                in_fence = true
+                fch = ch
+                flen = fl
+                out.push_bytes(b[pos..nxt])
+                prev_blank = false
+                pos = nxt
+                continue
+            }
+        }
+        if prev_blank && cols >= 4u64 && !is_blank {
+            // Indented code block line — leave untouched.
+            out.push_bytes(b[pos..nxt])
+            pos = nxt
+            continue
+        }
+        if is_blank || !has_footnote_marker_bytes(b[pos..le]) {
+            out.push_bytes(b[pos..nxt])
+            prev_blank = is_blank
+            pos = nxt
+            continue
+        }
+
+        // Inline scan on `b[pos..le]` skipping code spans, escapes, `<...>`, and link destinations.
+        let no_bt_close: [bool; 33] = [false; 33]
+        let i = pos
+        let run_start = pos
+        while i < le {
+            let c = b[i]
+            if c == '\\' {
+                i = if i + 2u64 <= le { i + 2u64 } else { le }
+                continue
+            }
+            if c == '`' {
+                let k_start = i
+                while i < le && b[i] == '`' { i = i + 1u64 }
+                let k = i - k_start
+                if k <= 32u64 && no_bt_close[k] { continue }
+                let scan = i
+                let found_end: u64 = 0u64
+                while scan < le {
+                    let hit = std.bytes.find_byte(b, scan, le, '`')
+                    if hit >= le { break }
+                    let r0 = hit
+                    while hit < le && b[hit] == '`' { hit = hit + 1u64 }
+                    if hit - r0 == k {
+                        found_end = hit
+                        break
+                    }
+                    scan = hit
+                }
+                if found_end > 0u64 {
+                    i = found_end
+                } else if k <= 32u64 {
+                    no_bt_close[k] = true
+                }
+                continue
+            }
+            if c == '<' {
+                let gt = std.bytes.find_byte(b, i + 1u64, le, '>')
+                let lt_in = std.bytes.find_byte(b, i + 1u64, gt, '<')
+                if gt < le && lt_in >= gt && gt > i + 1u64 {
+                    i = gt + 1u64
+                    continue
+                }
+            }
+            if c == ']' && i + 1u64 < le && b[i + 1u64] == '(' {
+                // Skip inline link destination `](...)` so `[^1]` inside a URL is untouched.
+                let scan = i + 2u64
+                let pdepth: u64 = 1u64
+                while scan < le && pdepth > 0u64 {
+                    let ch = b[scan]
+                    if ch == '\\' && scan + 1u64 < le {
+                        scan = scan + 2u64
+                        continue
+                    }
+                    if ch == '(' { pdepth = pdepth + 1u64 }
+                    else if ch == ')' { pdepth = pdepth - 1u64 }
+                    scan = scan + 1u64
+                }
+                if pdepth == 0u64 {
+                    i = scan
+                    continue
+                }
+            }
+            if c == '[' && i + 2u64 < le && b[i + 1u64] == '^' {
+                let llo = i + 2u64
+                let j = llo
+                let valid = false
+                while j < le && j - llo <= MAX_FOOTNOTE_LABEL_LEN {
+                    let ch = b[j]
+                    if ch == ']' {
+                        valid = j > llo
+                        break
+                    }
+                    if !is_valid_fn_label_byte(ch) { break }
+                    j = j + 1u64
+                }
+                // Explicit inline link `[^a](url)` wins over footnote ref!
+                if valid && !(j + 1u64 < le && b[j + 1u64] == '(') {
+                    let norm = ext_ascii_lower_str(b, llo, j)
+                    if def_map.get_cloned_str(norm) is .Some(di) {
+                        if defs[di].number == 0u64 {
+                            let assigned = order.len() + 1u64
+                            defs[di].number = assigned
+                            order.push(di)
+                        }
+                        defs[di].ref_count = defs[di].ref_count + 1u64
+                        let num = defs[di].number
+                        let ref_ix = defs[di].ref_count
+                        if i > run_start {
+                            out.push_bytes(b[run_start..i])
+                        }
+                        if for_ansi_plain {
+                            // Escape brackets so pkg/md emits literal `[N]` with exact width.
+                            out.push_str("\\[")
+                            out.push_u64(num)
+                            out.push_str("\\]")
+                        } else {
+                            push_fn_sentinel(mut out, num, ref_ix)
+                        }
+                        matched_any = true
+                        i = j + 1u64
+                        run_start = i
+                        continue
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+        if run_start < nxt {
+            out.push_bytes(b[run_start..nxt])
+        }
+        prev_blank = false
+        pos = nxt
+    }
+
+    if !matched_any {
+        return (src.clone(), false)
+    }
+    (out.into_str_lossy(), true)
+}
+
+/// Extract GFM footnote definitions, resolve inline `[^label]` references in BFS reading order
+/// (dropping unused defs and safely terminating cycles), and strip definitions from `clean_body`.
+/// Lazily allocates `clean` only on the first top-level definition so code fences containing
+/// `[^x]:` incur zero full-document copies.
+@overflow(wrap)
+priv fn process_footnotes(src: str, for_ansi_plain: bool) -> FootnoteResult {
+    let b: [u8] = src
+    let n = b.len()
+    if !has_footnote_marker_bytes(b) {
+        return FootnoteResult { has_footnotes: false, clean_body: .None, footnotes: Vec.new<ResolvedFootnote>() }
+    }
+
+    let clean = std.bytes.Bytes.new()
+    let defs = Vec.new<RawFootnoteDef>()
+    let def_map = Map.new<str, u64>()
+    let saw_any_def = false
+
+    let in_fence = false
+    let fch: u8 = 0u8
+    let flen: u64 = 0u64
+    let prev_blank = true
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let (le, nxt) = ext_scan_line(b, pos)
+        let (cols, first_nb) = count_indent_cols(b, pos, le)
+        let is_blank = first_nb >= le
+
+        if in_fence {
+            if saw_any_def { clean.push_bytes(b[pos..nxt]) }
+            if cols < 4u64 && is_fence_close(b, first_nb, le, fch, flen) {
+                in_fence = false
+            }
+            prev_blank = false
+            pos = nxt
+            continue
+        }
+        if cols < 4u64 {
+            if match_fence_open(b, first_nb, le) is .Some((ch, fl)) {
+                in_fence = true
+                fch = ch
+                flen = fl
+                if saw_any_def { clean.push_bytes(b[pos..nxt]) }
+                prev_blank = false
+                pos = nxt
+                continue
+            }
+        }
+        if prev_blank && cols >= 4u64 && !is_blank {
+            if saw_any_def { clean.push_bytes(b[pos..nxt]) }
+            pos = nxt
+            continue
+        }
+        if cols < 4u64 && !is_blank {
+            if match_fn_def_opener(b, first_nb, le) is .Some((llo, lhi, after)) {
+                if !saw_any_def {
+                    saw_any_def = true
+                    clean = std.bytes.Bytes.with_capacity(n)
+                    if pos > 0u64 {
+                        clean.push_bytes(b[0u64..pos])
+                    }
+                }
+                let raw_label = ext_slice_str(b, llo, lhi)
+                let norm = ext_ascii_lower_str(b, llo, lhi)
+                let body_buf = std.bytes.Bytes.with_capacity(128u64)
+                let has_content = after < le
+                if has_content {
+                    body_buf.push_bytes(b[after..le])
+                    body_buf.push_byte('\n')
+                }
+                let def_prev_was_para = has_content && !starts_interrupting_block(b, after, le)
+                let pending_blanks_start: u64 = 0u64
+                let pending_blanks_count: u64 = 0u64
+
+                pos = nxt
+                while pos < n {
+                    let (cle, cnxt) = ext_scan_line(b, pos)
+                    let (ccols, cfirst) = count_indent_cols(b, pos, cle)
+                    let cblank = cfirst >= cle
+                    if cblank {
+                        if pending_blanks_count == 0u64 {
+                            pending_blanks_start = pos
+                        }
+                        pending_blanks_count = pending_blanks_count + 1u64
+                        pos = cnxt
+                        continue
+                    }
+                    if ccols >= 4u64 {
+                        if pending_blanks_count > 0u64 {
+                            for _ in 0u64..pending_blanks_count {
+                                body_buf.push_byte('\n')
+                            }
+                            pending_blanks_count = 0u64
+                        }
+                        push_dedent4_line(mut body_buf, b, pos, cle)
+                        def_prev_was_para = !starts_interrupting_block(b, cfirst, cle)
+                        pos = cnxt
+                        continue
+                    }
+                    // Non-indented line (`ccols < 4`).
+                    if pending_blanks_count > 0u64 {
+                        // Buffered blank lines belong to the outer document.
+                        pos = pending_blanks_start
+                        pending_blanks_count = 0u64
+                        break
+                    }
+                    if def_prev_was_para && !starts_interrupting_block(b, cfirst, cle) {
+                        body_buf.push_bytes(b[cfirst..cle])
+                        body_buf.push_byte('\n')
+                        pos = cnxt
+                        continue
+                    }
+                    break
+                }
+                // First definition wins; duplicates are still stripped so pkg/md won't treat them as link refs.
+                if def_map.get_cloned_str(norm) is .None && defs.len() < MAX_FOOTNOTE_DEFS {
+                    let idx = defs.len()
+                    def_map.insert(move norm, idx)
+                    defs.push(RawFootnoteDef {
+                        label: move raw_label
+                        body: body_buf.into_str_lossy()
+                        number: 0u64
+                        ref_count: 0u64
+                    })
+                }
+                // Ensure separation from preceding block if needed.
+                if !clean.is_empty() {
+                    let cb = clean.view_of()
+                    if cb[cb.len() - 1u64] != '\n' {
+                        clean.push_byte('\n')
+                    }
+                }
+                prev_blank = true
+                continue
+            }
+        }
+
+        if saw_any_def { clean.push_bytes(b[pos..nxt]) }
+        prev_blank = is_blank
+        pos = nxt
+    }
+
+    if !saw_any_def {
+        return FootnoteResult { has_footnotes: false, clean_body: .None, footnotes: Vec.new<ResolvedFootnote>() }
+    }
+
+    let order = Vec.new<u64>()
+    let body_step1 = clean.into_str_lossy()
+    let (rewritten_body, _) = rewrite_fn_refs_in_text(body_step1, def_map, mut defs, mut order, for_ansi_plain)
+
+    // BFS drain over referenced footnote bodies so nested footnotes get reading-order numbers
+    // and cycles / unreachable definitions terminate in O(V + E).
+    let q_idx: u64 = 0u64
+    while q_idx < order.len() {
+        let di = order[q_idx]
+        let cur_body = defs[di].body.clone()
+        let (rw, changed) = rewrite_fn_refs_in_text(cur_body, def_map, mut defs, mut order, for_ansi_plain)
+        if changed {
+            defs[di].body = move rw
+        }
+        q_idx = q_idx + 1u64
+    }
+
+    let resolved = Vec.with_capacity<ResolvedFootnote>(order.len())
+    for oi in 0u64..order.len() {
+        let di = order[oi]
+        resolved.push(ResolvedFootnote {
+            number: defs[di].number
+            label: defs[di].label.clone()
+            body: defs[di].body.clone()
+            ref_count: defs[di].ref_count
+        })
+    }
+
+    FootnoteResult {
+        has_footnotes: true
+        clean_body: .Some(move rewritten_body)
+        footnotes: move resolved
+    }
+}
+
+/// Percent/HTML-escape a footnote label for safe HTML `id` and `href` attributes (blocks XSS).
+@overflow(wrap)
+priv fn push_fn_id_escaped(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    let hex: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+    ]
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let safe = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.'
+        if safe {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(c >> 4u8).to_u64()])
+            out.push_byte(hex[(c & 0x0Fu8).to_u64()])
+        }
+    }
+}

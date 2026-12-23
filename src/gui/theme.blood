@@ -1,0 +1,412 @@
+namespace bmd
+
+// ============================================================================
+// GUI Color Palettes & Interned Document Styles
+// ============================================================================
+
+pub struct Palette {
+    pub bg: ui.Color
+    pub surface: ui.Color
+    pub surface_alt: ui.Color
+    pub sidebar_bg: ui.Color
+    pub border: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub accent: ui.Color
+    pub accent_soft: ui.Color
+    pub code_bg: ui.Color
+    pub code_header: ui.Color
+    pub quote_bar: ui.Color
+    pub success: ui.Color
+    pub danger: ui.Color
+    pub danger_bg: ui.Color
+    pub syn_keyword: ui.Color
+    pub syn_string: ui.Color
+    pub syn_comment: ui.Color
+    pub syn_number: ui.Color
+    pub syn_type: ui.Color
+    pub syn_fn: ui.Color
+    pub syn_op: ui.Color
+    pub syn_add: ui.Color
+    pub syn_del: ui.Color
+    pub al_note_rail: ui.Color
+    pub al_note_fg: ui.Color
+    pub al_note_bg: ui.Color
+    pub al_tip_rail: ui.Color
+    pub al_tip_fg: ui.Color
+    pub al_tip_bg: ui.Color
+    pub al_imp_rail: ui.Color
+    pub al_imp_fg: ui.Color
+    pub al_imp_bg: ui.Color
+    pub al_warn_rail: ui.Color
+    pub al_warn_fg: ui.Color
+    pub al_warn_bg: ui.Color
+    pub al_caut_rail: ui.Color
+    pub al_caut_fg: ui.Color
+    pub al_caut_bg: ui.Color
+}
+
+pub fn palette_for(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: ui.Color.srgb(13u8, 17u8, 23u8, 1.0)
+            surface: ui.Color.srgb(22u8, 27u8, 34u8, 1.0)
+            surface_alt: ui.Color.srgb(28u8, 33u8, 40u8, 1.0)
+            sidebar_bg: ui.Color.srgb(17u8, 22u8, 29u8, 1.0)
+            border: ui.Color.srgb(48u8, 54u8, 61u8, 1.0)
+            text: ui.Color.srgb(230u8, 237u8, 243u8, 1.0)
+            muted: ui.Color.srgb(139u8, 148u8, 158u8, 1.0)
+            accent: ui.Color.srgb(88u8, 166u8, 255u8, 1.0)
+            accent_soft: ui.Color.srgb(31u8, 58u8, 95u8, 0.55)
+            code_bg: ui.Color.srgb(20u8, 25u8, 32u8, 1.0)
+            code_header: ui.Color.srgb(28u8, 34u8, 43u8, 1.0)
+            quote_bar: ui.Color.srgb(88u8, 166u8, 255u8, 0.85)
+            success: ui.Color.srgb(63u8, 185u8, 80u8, 1.0)
+            danger: ui.Color.srgb(248u8, 81u8, 73u8, 1.0)
+            danger_bg: ui.Color.srgb(73u8, 25u8, 25u8, 0.65)
+            syn_keyword: ui.Color.srgb(255u8, 123u8, 114u8, 1.0)
+            syn_string: ui.Color.srgb(165u8, 214u8, 255u8, 1.0)
+            syn_comment: ui.Color.srgb(139u8, 148u8, 158u8, 1.0)
+            syn_number: ui.Color.srgb(121u8, 192u8, 255u8, 1.0)
+            syn_type: ui.Color.srgb(255u8, 166u8, 87u8, 1.0)
+            syn_fn: ui.Color.srgb(210u8, 168u8, 255u8, 1.0)
+            syn_op: ui.Color.srgb(201u8, 209u8, 217u8, 1.0)
+            syn_add: ui.Color.srgb(86u8, 211u8, 100u8, 1.0)
+            syn_del: ui.Color.srgb(255u8, 123u8, 114u8, 1.0)
+            al_note_rail: ui.Color.srgb(31u8, 111u8, 235u8, 1.0)
+            al_note_fg: ui.Color.srgb(68u8, 147u8, 248u8, 1.0)
+            al_note_bg: ui.Color.srgb(56u8, 139u8, 253u8, 0.10)
+            al_tip_rail: ui.Color.srgb(35u8, 134u8, 54u8, 1.0)
+            al_tip_fg: ui.Color.srgb(63u8, 185u8, 80u8, 1.0)
+            al_tip_bg: ui.Color.srgb(46u8, 160u8, 67u8, 0.15)
+            al_imp_rail: ui.Color.srgb(137u8, 87u8, 229u8, 1.0)
+            al_imp_fg: ui.Color.srgb(171u8, 125u8, 248u8, 1.0)
+            al_imp_bg: ui.Color.srgb(171u8, 125u8, 248u8, 0.15)
+            al_warn_rail: ui.Color.srgb(158u8, 106u8, 3u8, 1.0)
+            al_warn_fg: ui.Color.srgb(210u8, 153u8, 34u8, 1.0)
+            al_warn_bg: ui.Color.srgb(187u8, 128u8, 9u8, 0.15)
+            al_caut_rail: ui.Color.srgb(218u8, 54u8, 51u8, 1.0)
+            al_caut_fg: ui.Color.srgb(248u8, 81u8, 73u8, 1.0)
+            al_caut_bg: ui.Color.srgb(248u8, 81u8, 73u8, 0.10)
+        }
+    } else {
+        Palette {
+            bg: ui.Color.srgb(252u8, 252u8, 250u8, 1.0)
+            surface: ui.Color.srgb(246u8, 248u8, 250u8, 1.0)
+            surface_alt: ui.Color.srgb(238u8, 242u8, 246u8, 1.0)
+            sidebar_bg: ui.Color.srgb(244u8, 246u8, 248u8, 1.0)
+            border: ui.Color.srgb(208u8, 215u8, 222u8, 1.0)
+            text: ui.Color.srgb(31u8, 35u8, 40u8, 1.0)
+            muted: ui.Color.srgb(101u8, 109u8, 118u8, 1.0)
+            accent: ui.Color.srgb(9u8, 105u8, 218u8, 1.0)
+            accent_soft: ui.Color.srgb(221u8, 244u8, 255u8, 0.9)
+            code_bg: ui.Color.srgb(246u8, 248u8, 250u8, 1.0)
+            code_header: ui.Color.srgb(234u8, 238u8, 242u8, 1.0)
+            quote_bar: ui.Color.srgb(9u8, 105u8, 218u8, 0.75)
+            success: ui.Color.srgb(26u8, 127u8, 55u8, 1.0)
+            danger: ui.Color.srgb(207u8, 34u8, 46u8, 1.0)
+            danger_bg: ui.Color.srgb(255u8, 235u8, 233u8, 1.0)
+            syn_keyword: ui.Color.srgb(207u8, 34u8, 46u8, 1.0)
+            syn_string: ui.Color.srgb(10u8, 48u8, 105u8, 1.0)
+            syn_comment: ui.Color.srgb(110u8, 119u8, 129u8, 1.0)
+            syn_number: ui.Color.srgb(5u8, 80u8, 174u8, 1.0)
+            syn_type: ui.Color.srgb(149u8, 56u8, 0u8, 1.0)
+            syn_fn: ui.Color.srgb(130u8, 80u8, 223u8, 1.0)
+            syn_op: ui.Color.srgb(36u8, 41u8, 47u8, 1.0)
+            syn_add: ui.Color.srgb(17u8, 99u8, 41u8, 1.0)
+            syn_del: ui.Color.srgb(164u8, 14u8, 38u8, 1.0)
+            al_note_rail: ui.Color.srgb(9u8, 105u8, 218u8, 1.0)
+            al_note_fg: ui.Color.srgb(9u8, 105u8, 218u8, 1.0)
+            al_note_bg: ui.Color.srgb(221u8, 244u8, 255u8, 1.0)
+            al_tip_rail: ui.Color.srgb(26u8, 127u8, 55u8, 1.0)
+            al_tip_fg: ui.Color.srgb(26u8, 127u8, 55u8, 1.0)
+            al_tip_bg: ui.Color.srgb(218u8, 251u8, 225u8, 1.0)
+            al_imp_rail: ui.Color.srgb(130u8, 80u8, 223u8, 1.0)
+            al_imp_fg: ui.Color.srgb(130u8, 80u8, 223u8, 1.0)
+            al_imp_bg: ui.Color.srgb(251u8, 239u8, 255u8, 1.0)
+            al_warn_rail: ui.Color.srgb(154u8, 103u8, 0u8, 1.0)
+            al_warn_fg: ui.Color.srgb(154u8, 103u8, 0u8, 1.0)
+            al_warn_bg: ui.Color.srgb(255u8, 248u8, 197u8, 1.0)
+            al_caut_rail: ui.Color.srgb(207u8, 34u8, 46u8, 1.0)
+            al_caut_fg: ui.Color.srgb(209u8, 36u8, 47u8, 1.0)
+            al_caut_bg: ui.Color.srgb(255u8, 235u8, 233u8, 1.0)
+        }
+    }
+}
+
+@inline
+priv fn alert_kind_index(kind: AlertKind) -> u64 {
+    match kind {
+        .Note => 0u64
+        .Tip => 1u64
+        .Important => 2u64
+        .Warning => 3u64
+        .Caution => 4u64
+    }
+}
+
+@inline
+priv fn tone_color(pal: Palette, tone: syntax.Tone) -> ui.Color {
+    match tone {
+        .Plain | .Space | .Variable => pal.text
+        .Keyword => pal.syn_keyword
+        .StringLit => pal.syn_string
+        .Comment => pal.syn_comment
+        .Number | .Constant => pal.syn_number
+        .Type => pal.syn_type
+        .Function => pal.syn_fn
+        .Property | .Parameter => pal.accent
+        .Operator | .Punctuation => pal.syn_op
+        .Addition => pal.syn_add
+        .Deletion => pal.syn_del
+        .Info => pal.muted
+    }
+}
+
+priv struct DocStyles {
+    body: ui.StyleId
+    quote_txt: ui.StyleId
+    rule: ui.StyleId
+    quote_box: ui.StyleId
+    quote_rail: ui.StyleId
+    bullet_disc: ui.StyleId
+    bullet_ring: ui.StyleId
+    bullet_square: ui.StyleId
+    list_num: ui.StyleId
+    check_on: ui.StyleId
+    check_off: ui.StyleId
+    err: ui.StyleId
+    err_txt: ui.StyleId
+    headings: [ui.StyleId; 5]
+    code_card: ui.StyleId
+    code_hdr: ui.StyleId
+    code_hdr_txt: ui.StyleId
+    copy_btn: ui.StyleId
+    copy_btn_done: ui.StyleId
+    card_hdr: ui.StyleId
+    mermaid_card: ui.StyleId
+    math_card: ui.StyleId
+    clip_box: ui.StyleId
+    media_card: ui.StyleId
+    media_cap: ui.StyleId
+    link_pill: ui.StyleId
+    table_wrap: ui.StyleId
+    table_hdr_bg: ui.StyleId
+    table_row_even: ui.StyleId
+    table_row_odd: ui.StyleId
+    table_hdr_txt: ui.StyleId
+    table_cell_txt: ui.StyleId
+    fm_card: ui.StyleId
+    fm_hdr: ui.StyleId
+    fm_key: ui.StyleId
+    fm_val: ui.StyleId
+    fm_chip: ui.StyleId
+    alert_box: [ui.StyleId; 5]
+    alert_rail: [ui.StyleId; 5]
+    alert_hdr: [ui.StyleId; 5]
+    fn_hdr: ui.StyleId
+    fn_num: ui.StyleId
+    fn_pill: ui.StyleId
+}
+
+priv fn intern_heading_style(mut v: ui.View<GuiMsg>, color: ui.Color, pt: f32) -> ui.StyleId {
+    v.style(ui.Style.plain().with_color(color).with_font(ui.Font.sized(pt, ui.FACE_BOLD)))
+}
+
+priv fn intern_alert_box(mut v: ui.View<GuiMsg>, bg: ui.Color, rail: ui.Color) -> ui.StyleId {
+    v.style(ui.Style.plain().with_bg(bg).with_border(1.0, rail).with_radius(8.0).with_pad_xy(14.0, 10.0))
+}
+
+priv fn intern_alert_rail(mut v: ui.View<GuiMsg>, rail: ui.Color) -> ui.StyleId {
+    v.style(ui.Style.plain().with_bg(rail).with_radius(2.0))
+}
+
+priv fn intern_alert_hdr(mut v: ui.View<GuiMsg>, fg: ui.Color) -> ui.StyleId {
+    v.style(ui.Style.plain().with_color(fg).with_font(ui.Font.sized(13.5, ui.FACE_SEMIBOLD)))
+}
+
+priv fn intern_doc_styles(mut v: ui.View<GuiMsg>, pal: Palette) -> DocStyles {
+    let clipped_surface_card = v.style(
+        ui.Style {
+            clip_children: true
+            ..ui.Style.plain()
+                .with_bg(pal.surface)
+                .with_border(1.0, pal.border)
+                .with_radius(10.0)
+        }
+    )
+    let err = v.style(
+        ui.Style.plain()
+            .with_bg(pal.danger_bg)
+            .with_border(1.0, pal.danger)
+            .with_radius(8.0)
+            .with_pad_xy(14.0, 10.0)
+    )
+    let err_txt = v.style(ui.Style.plain().with_color(pal.danger).with_font(ui.Font.sized(12.5, ui.FACE_MONO)))
+    DocStyles {
+        body: v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(15.0, ui.FACE_REGULAR)))
+        quote_txt: v.style(ui.Style.plain().with_color(pal.muted).with_font(ui.Font.sized(14.5, ui.FACE_REGULAR)))
+        rule: v.style(ui.Style.plain().with_bg(pal.border))
+        quote_box: v.style(
+            ui.Style.plain()
+                .with_bg(pal.surface)
+                .with_border(1.0, pal.border)
+                .with_radius(6.0)
+                .with_pad_xy(14.0, 10.0)
+        )
+        quote_rail: v.style(ui.Style.plain().with_bg(pal.quote_bar).with_radius(2.0))
+        bullet_disc: v.style(
+            ui.Style.plain()
+                .with_bg(pal.muted)
+                .with_corners(ui.CornerShape.Circle)
+        )
+        bullet_ring: v.style(
+            ui.Style.plain()
+                .with_border(1.4, pal.muted)
+                .with_corners(ui.CornerShape.Circle)
+        )
+        bullet_square: v.style(
+            ui.Style.plain()
+                .with_bg(pal.muted)
+                .with_radius(1.2)
+        )
+        list_num: v.style(
+            ui.Style.plain()
+                .with_color(pal.muted)
+                .with_font(ui.Font.aligned(14.5, ui.FACE_MEDIUM, ui.TextAlign.Right))
+        )
+        check_on: v.style(
+            ui.Style.plain()
+                .with_bg(pal.success)
+                .with_hover_opacity(0.88)
+                .with_radius(4.5)
+        )
+        check_off: v.style(
+            ui.Style.plain()
+                .with_bg(pal.surface)
+                .with_hover_bg(pal.accent_soft)
+                .with_border(1.5, pal.border)
+                .with_hover_border(pal.accent)
+                .with_radius(4.5)
+        )
+        err
+        err_txt
+        headings: [
+            intern_heading_style(mut v, pal.text, 28.0),
+            intern_heading_style(mut v, pal.text, 22.0),
+            intern_heading_style(mut v, pal.text, 18.0),
+            intern_heading_style(mut v, pal.text, 16.0),
+            intern_heading_style(mut v, pal.text, 14.5),
+        ]
+        code_card: v.style(
+            ui.Style {
+                clip_children: true
+                ..ui.Style.plain()
+                    .with_bg(pal.code_bg)
+                    .with_border(1.0, pal.border)
+                    .with_radius(10.0)
+            }
+        )
+        code_hdr: v.style(ui.Style.plain().with_bg(pal.code_header).with_pad_xy(14.0, 5.0))
+        code_hdr_txt: v.style(ui.Style.plain().with_color(pal.muted).with_font(ui.Font.sized(11.0, ui.FACE_SEMIBOLD)))
+        copy_btn: v.style(
+            ui.Style.plain()
+                .with_bg(pal.surface)
+                .with_hover_bg(pal.accent_soft)
+                .with_color(pal.muted)
+                .with_border(1.0, pal.border)
+                .with_hover_border(pal.accent)
+                .with_radius(5.0)
+                .with_pad_xy(8.0, 3.0)
+                .with_font(ui.Font.sized(11.0, ui.FACE_MEDIUM))
+        )
+        copy_btn_done: v.style(
+            ui.Style.plain()
+                .with_bg(pal.al_tip_bg)
+                .with_color(pal.success)
+                .with_border(1.0, pal.success)
+                .with_radius(5.0)
+                .with_pad_xy(8.0, 3.0)
+                .with_font(ui.Font.sized(11.0, ui.FACE_SEMIBOLD))
+        )
+        card_hdr: v.style(ui.Style.plain().with_bg(pal.surface_alt).with_pad_xy(12.0, 5.0))
+        mermaid_card: clipped_surface_card
+        math_card: clipped_surface_card
+        clip_box: v.style(ui.Style { clip_children: true })
+        media_card: clipped_surface_card
+        media_cap: v.style(ui.Style.plain().with_color(pal.muted).with_font(ui.Font.sized(11.5, ui.FACE_REGULAR)))
+        link_pill: v.style(
+            ui.Style.plain()
+                .with_bg(pal.accent_soft)
+                .with_color(pal.accent)
+                .with_border(1.0, pal.border)
+                .with_radius(6.0)
+                .with_pad_xy(8.0, 3.0)
+                .with_font(ui.Font.sized(11.5, ui.FACE_MEDIUM))
+        )
+        table_wrap: v.style(
+            ui.Style {
+                clip_children: true
+                ..ui.Style.plain()
+                    .with_border(1.0, pal.border)
+                    .with_radius(8.0)
+            }
+        )
+        table_hdr_bg: v.style(ui.Style { clip_children: true, ..ui.Style.plain().with_bg(pal.surface_alt).with_pad_xy(10.0, 8.0) })
+        table_row_even: v.style(ui.Style { clip_children: true, ..ui.Style.plain().with_bg(pal.bg).with_pad_xy(10.0, 7.0) })
+        table_row_odd: v.style(ui.Style { clip_children: true, ..ui.Style.plain().with_bg(pal.surface).with_pad_xy(10.0, 7.0) })
+        table_hdr_txt: v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)))
+        table_cell_txt: v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
+        fm_card: v.style(
+            ui.Style.plain()
+                .with_bg(pal.surface)
+                .with_border(1.0, pal.border)
+                .with_radius(8.0)
+                .with_pad_xy(14.0, 10.0)
+        )
+        fm_hdr: v.style(ui.Style.plain().with_color(pal.muted).with_font(ui.Font.sized(10.5, ui.FACE_SEMIBOLD)))
+        fm_key: v.style(ui.Style.plain().with_color(pal.muted).with_font(ui.Font.sized(12.5, ui.FACE_MEDIUM)))
+        fm_val: v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(12.5, ui.FACE_REGULAR)))
+        fm_chip: v.style(
+            ui.Style.plain()
+                .with_bg(pal.surface_alt)
+                .with_color(pal.text)
+                .with_border(1.0, pal.border)
+                .with_radius(999.0)
+                .with_pad_xy(7.0, 2.0)
+                .with_font(ui.Font.sized(11.0, ui.FACE_MEDIUM))
+        )
+        alert_box: [
+            intern_alert_box(mut v, pal.al_note_bg, pal.al_note_rail),
+            intern_alert_box(mut v, pal.al_tip_bg, pal.al_tip_rail),
+            intern_alert_box(mut v, pal.al_imp_bg, pal.al_imp_rail),
+            intern_alert_box(mut v, pal.al_warn_bg, pal.al_warn_rail),
+            intern_alert_box(mut v, pal.al_caut_bg, pal.al_caut_rail),
+        ]
+        alert_rail: [
+            intern_alert_rail(mut v, pal.al_note_rail),
+            intern_alert_rail(mut v, pal.al_tip_rail),
+            intern_alert_rail(mut v, pal.al_imp_rail),
+            intern_alert_rail(mut v, pal.al_warn_rail),
+            intern_alert_rail(mut v, pal.al_caut_rail),
+        ]
+        alert_hdr: [
+            intern_alert_hdr(mut v, pal.al_note_fg),
+            intern_alert_hdr(mut v, pal.al_tip_fg),
+            intern_alert_hdr(mut v, pal.al_imp_fg),
+            intern_alert_hdr(mut v, pal.al_warn_fg),
+            intern_alert_hdr(mut v, pal.al_caut_fg),
+        ]
+        fn_hdr: v.style(ui.Style.plain().with_color(pal.muted).with_font(ui.Font.sized(13.5, ui.FACE_SEMIBOLD)))
+        fn_num: v.style(ui.Style.plain().with_color(pal.muted).with_font(ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, ui.TextAlign.Right)))
+        fn_pill: v.style(
+            ui.Style.plain()
+                .with_bg(pal.accent_soft)
+                .with_color(pal.accent)
+                .with_border(1.0, pal.border)
+                .with_radius(5.0)
+                .with_pad_xy(6.0, 2.0)
+                .with_font(ui.Font.sized(11.0, ui.FACE_SEMIBOLD))
+        )
+    }
+}

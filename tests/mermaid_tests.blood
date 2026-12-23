@@ -1,0 +1,261 @@
+namespace bmd
+
+// ============================================================================
+// Mermaid Diagram Layout, Geometry Invariant & In-Place Theme Recolor Tests
+// ============================================================================
+
+test "lays out mermaid flowchart into vector scene with text labels" {
+    let chart = "flowchart LR\n  A[Markdown] --> B[SVG]\n  B --> C[GPU]"
+    match layout_mermaid_block(chart, true, 760.0) {
+        .Ready { scene } => {
+            assert scene.width > 50.0 && scene.height > 30.0
+            assert !scene.fills.is_empty()
+            assert !scene.strokes.is_empty()
+            assert scene.labels.len() >= 3u64
+            let saw_md = false
+            let saw_gpu = false
+            for lbl in scene.labels {
+                if lbl.text == "Markdown" { saw_md = true }
+                if lbl.text == "GPU" { saw_gpu = true }
+            }
+            assert saw_md && saw_gpu
+        }
+        .Failed { .. } | .Pending => assert false
+    }
+
+    let light_res = layout_mermaid_block(chart, false, 760.0)
+    assert light_res is .Ready { .. }
+
+    let svg_out = mermaid_to_svg(chart, true)
+    assert svg_out is .Ok(s) && s.contains("<svg")
+}
+
+test "handles malformed mermaid gracefully without trapping" {
+    let bad = layout_mermaid_block("not_a_real_diagram ??? {{{", true, 400.0)
+    assert bad is .Failed { .. }
+}
+
+test "all example mermaid diagrams lay out cleanly without overlaps or missing labels in dark and light modes" {
+    provide { std.sys.Host } {
+        let paths: [str; 3] = ["examples/demo.md", "examples/architecture.md", "examples/stress.md"]
+        for pi in 0u64..3u64 {
+            let text = std.sys.Fs.read_text(paths[pi])?
+            let doc = parse_document_lazy(text)
+            let di: u64 = 0u64
+            for blk in doc.blocks {
+                if blk is .Mermaid { source, .. } {
+                    di = di + 1u64
+                    for dark_i in 0u64..2u64 {
+                        let dark = dark_i == 0u64
+                        match layout_mermaid_block(source, dark, 760.0) {
+                            .Ready { scene } => {
+                                assert_mmd_scene_invariants(scene)
+                                if pi == 2u64 && di == 1u64 {
+                                    // 1.1 Multi-Subgraph Microservice Topology: 3 disjoint subgraphs, diamond, cylinders, pills.
+                                    assert scene.subgraphs.len() == 3u64
+                                    assert mmd_scene_has_label_substr(scene, "WAF")
+                                    assert mmd_scene_has_label_substr(scene, "Rate Limit")
+                                    assert mmd_scene_has_label_substr(scene, "Allowed")
+                                    assert mmd_scene_has_label_substr(scene, "Blocked")
+                                    assert mmd_scene_has_label_substr(scene, "Authentication")
+                                    assert mmd_scene_has_label_substr(scene, "Core Services")
+                                    assert mmd_scene_has_label_substr(scene, "Storage Layer")
+                                    assert mmd_scene_has_label_substr(scene, "Key Cache")
+                                    assert mmd_scene_has_label_substr(scene, "Event Broker")
+                                    assert mmd_scene_has_label_substr(scene, "Primary Postgres")
+                                    assert mmd_scene_has_label_substr(scene, "Columnar Store")
+                                    assert mmd_scene_has_label_substr(scene, "Read Replica")
+                                    assert mmd_scene_has_label_substr(scene, "Inverted Index")
+                                } else if pi == 2u64 && di == 2u64 {
+                                    assert mmd_scene_has_label_substr(scene, "Cache Hit?")
+                                    assert mmd_scene_has_label_substr(scene, "Yes")
+                                    assert mmd_scene_has_label_substr(scene, "No")
+                                } else if pi == 2u64 && di == 3u64 {
+                                    assert mmd_scene_has_label_substr(scene, "Higher Term Seen")
+                                    assert mmd_scene_has_label_substr(scene, "Higher Term Discovered")
+                                    assert mmd_scene_has_label_substr(scene, "Split Vote Timeout")
+                                } else if pi == 2u64 && di == 5u64 {
+                                    assert mmd_scene_has_label_substr(scene, "Cost-Based")
+                                    assert mmd_scene_has_label_substr(scene, "Small Build")
+                                    assert mmd_scene_has_label_substr(scene, "Pre-Sorted")
+                                } else if pi == 2u64 && di == 6u64 {
+                                    // 1.6 Horizontal Pipeline (LR) stays horizontal (wider than tall).
+                                    assert scene.width > scene.height
+                                }
+                            }
+                            .Failed { .. } | .Pending => assert false
+                        }
+                    }
+                    let svg = mermaid_to_svg(source, true)
+                    assert svg is .Ok(s) && s.contains("<svg") && s.contains("</svg>")
+                }
+            }
+        }
+    }
+}
+
+test "lays out sequence, composite state, multi-shape graph LR, and structured fallbacks cleanly" {
+    // Sequence diagram with participants, activation bars, alt/else, self-message, and note.
+    let seq_src = "sequenceDiagram\n    participant C as Client\n    participant A as API Gateway\n    participant D as Database\n    C->>+A: POST /orders\n    A->>A: Validate JWT\n    alt Cache Hit\n        A-->>C: 200 Cached\n    else Cache Miss\n        A->>+D: INSERT order\n        Note over A,D: Serializable tx\n        D-->>-A: Order ID\n        A-->>-C: 201 Created\n    end\n"
+    match layout_mermaid_block(seq_src, true, 760.0) {
+        .Ready { scene } => {
+            assert_mmd_scene_invariants(scene)
+            assert scene.nodes.len() == 3u64
+            assert mmd_scene_has_label_substr(scene, "API Gateway")
+            assert mmd_scene_has_label_substr(scene, "POST /orders")
+            assert mmd_scene_has_label_substr(scene, "Serializable tx")
+            assert mmd_scene_has_label_substr(scene, "alt")
+        }
+        .Failed { .. } | .Pending => assert false
+    }
+    assert layout_mermaid_block(seq_src, false, 760.0) is .Ready { .. }
+    assert mermaid_to_svg(seq_src, true) is .Ok(s) && s.contains("API Gateway")
+
+    // Composite state diagram collapses duplicate composite shadow node into unified subgraph.
+    let state_src = "stateDiagram-v2\n    [*] --> Idle\n    Idle --> Running : start\n    state Running {\n        Fetching --> Processing : data ready\n        Processing --> Done : commit\n    }\n    Running --> Failed : error\n    Failed --> Idle : retry\n    Running --> [*]\n"
+    match layout_mermaid_block(state_src, true, 760.0) {
+        .Ready { scene } => {
+            assert_mmd_scene_invariants(scene)
+            assert scene.subgraphs.len() == 1u64
+            assert scene.subgraphs[0u64].title == "Running"
+            // Must NOT spawn a duplicate leaf node named "Running".
+            for ni in 0u64..scene.nodes.len() {
+                assert scene.nodes[ni].key != "Running"
+            }
+            assert mmd_scene_has_label_substr(scene, "Idle")
+            assert mmd_scene_has_label_substr(scene, "Fetching")
+            assert mmd_scene_has_label_substr(scene, "Processing")
+            assert mmd_scene_has_label_substr(scene, "Done")
+            assert mmd_scene_has_label_substr(scene, "Failed")
+            assert mmd_scene_has_label_substr(scene, "retry")
+        }
+        .Failed { .. } | .Pending => assert false
+    }
+
+    // Multi-shape graph LR with <br/> labels, stadium, diamond, hexagon, cylinder, double-circle.
+    let shapes_src = "graph LR\n    A([Start<br/>Here]) --> B{Check<br/>Policy}\n    B -->|Pass| C{{Verify}}\n    B -.->|Skip| D[(Archive)]\n    C ==> E(((Done)))\n    D --> E\n"
+    match layout_mermaid_block(shapes_src, true, 760.0) {
+        .Ready { scene } => {
+            assert_mmd_scene_invariants(scene)
+            assert scene.width > scene.height
+            assert mmd_scene_has_label_substr(scene, "Start")
+            assert mmd_scene_has_label_substr(scene, "Policy")
+            assert mmd_scene_has_label_substr(scene, "Verify")
+            assert mmd_scene_has_label_substr(scene, "Archive")
+            assert mmd_scene_has_label_substr(scene, "Done")
+            assert mmd_scene_has_label_substr(scene, "Pass")
+            assert mmd_scene_has_label_substr(scene, "Skip")
+        }
+        .Failed { .. } | .Pending => assert false
+    }
+
+    // Empty fence, unsupported diagram type, and syntax error produce informative non-blank fallbacks.
+    match layout_mermaid_block("   \n  ", true, 760.0) {
+        .Failed { title, message, is_error, .. } => {
+            assert !is_error && !title.is_empty() && !message.is_empty()
+        }
+        .Ready { .. } | .Pending => assert false
+    }
+    match layout_mermaid_block("erDiagram\n    USER ||--o{ ORDER : places\n", true, 760.0) {
+        .Failed { title, preview, is_error, .. } => {
+            assert !is_error && title.contains("erDiagram") && preview.contains("USER")
+        }
+        .Ready { .. } | .Pending => assert false
+    }
+    match layout_mermaid_block("flowchart TD\n    A[Unclosed\n", true, 760.0) {
+        .Failed { message, preview, is_error, .. } => {
+            assert is_error && !message.is_empty() && preview.contains("Unclosed")
+        }
+        .Ready { .. } | .Pending => assert false
+    }
+
+    // Render all edge-case blocks headlessly in Dark and Light modes (portable for macOS + Linux CI).
+    let combined = "# Edge Cases\n\n```mermaid\n$seq_src```\n\n```mermaid\n$state_src```\n\n```mermaid\n$shapes_src```\n\n```mermaid\n```\n\n```mermaid\nerDiagram\n    USER ||--o{ ORDER : places\n```\n\n```mermaid\nflowchart TD\n    A[Unclosed\n```\n"
+    provide { std.sys.MemFs } {
+        let state = make_viewer_state("edge.md", "", move combined, true)
+        assert state.mermaid_assets.len() == 6u64
+        let (sh, sc) = open_headless_scene(true, 1120.0, 820.0)
+        step_viewer(state, mut sh, mut sc)
+        let cmds = ui.Cmds.new<GuiMsg>()
+        handle_gui_msg(mut state, .ToggleTheme, mut cmds)
+        sc.invalidate()
+        step_viewer(state, mut sh, mut sc)
+    }
+}
+
+priv fn assert_mmd_scene_colors_eq(a: MmdScene, b: MmdScene) {
+    assert a.fills.len() == b.fills.len()
+    for i in 0u64..a.fills.len() {
+        assert ui_color_eq(a.fills[i].fill, b.fills[i].fill)
+        assert ui_color_eq(a.fills[i].border_color, b.fills[i].border_color)
+    }
+    assert a.tris.len() == b.tris.len()
+    for i in 0u64..a.tris.len() {
+        assert ui_color_eq(a.tris[i].color, b.tris[i].color)
+    }
+    assert a.strokes.len() == b.strokes.len()
+    for i in 0u64..a.strokes.len() {
+        assert ui_color_eq(a.strokes[i].color, b.strokes[i].color)
+    }
+    assert a.labels.len() == b.labels.len()
+    for i in 0u64..a.labels.len() {
+        assert ui_color_eq(a.labels[i].color, b.labels[i].color)
+    }
+}
+
+test "perf invariant: recolor_mermaid_scene matches fresh light and dark layouts while preserving custom styles" {
+    let flow_custom = "flowchart TD\n    subgraph Core[Core Pipeline]\n        A[Ingress] -->|valid| B{Router}\n        B ==> C[(Store)]\n        B -.-> D[Fallback]\n    end\n    classDef hot fill:#3d1d24,stroke:#f85149,stroke-width:2.5px,color:#ffdce0\n    class A hot\n    style D fill:#1f2d3d,stroke:#58a6ff,stroke-width:2px,color:#ffffff\n"
+    let seq_src = "sequenceDiagram\n    participant C as Client\n    participant A as API\n    C->>+A: Request\n    alt Hit\n        A-->>C: Cached\n    else Miss\n        Note over C,A: Recompute\n        A-->>-C: Fresh\n    end\n"
+    let state_src = "stateDiagram-v2\n    [*] --> Idle\n    Idle --> Running : start\n    state Running {\n        Load --> Compute\n    }\n    Running --> [*]\n"
+
+    let diagrams = [flow_custom, seq_src, state_src]
+    for di in 0u64..diagrams.len() {
+        let src = diagrams[di]
+        let .Ready { scene } = layout_mermaid_block(src, true, 760.0) else { assert false }
+        let .Ready { scene: fresh_light } = layout_mermaid_block(src, false, 760.0) else { assert false }
+        let .Ready { scene: fresh_dark } = layout_mermaid_block(src, true, 760.0) else { assert false }
+
+        // Recoloring Dark -> Light in-place must match fresh Light layout bit-for-bit on every primitive.
+        recolor_mermaid_scene(mut scene, false)
+        assert_mmd_scene_colors_eq(scene, fresh_light)
+
+        // For the custom-styled flowchart, verify custom `classDef` & `style` colors survived untouched
+        // while themed primitives genuinely changed color from Dark to Light.
+        if di == 0u64 {
+            let custom_fill_count: u64 = 0u64
+            let custom_border_count: u64 = 0u64
+            let custom_label_count: u64 = 0u64
+            let saw_themed_change = false
+
+            for i in 0u64..scene.fills.len() {
+                let f = scene.fills[i]
+                if f.fill_role is .Custom {
+                    assert ui_color_eq(f.fill, fresh_dark.fills[i].fill)
+                    custom_fill_count = custom_fill_count + 1u64
+                } else if !ui_color_eq(f.fill, fresh_dark.fills[i].fill) {
+                    saw_themed_change = true
+                }
+                if f.border_role is .Custom && f.border_w > 0.0 {
+                    assert ui_color_eq(f.border_color, fresh_dark.fills[i].border_color)
+                    custom_border_count = custom_border_count + 1u64
+                }
+            }
+            for i in 0u64..scene.labels.len() {
+                let l = scene.labels[i]
+                if l.role is .Custom {
+                    assert ui_color_eq(l.color, fresh_dark.labels[i].color)
+                    custom_label_count = custom_label_count + 1u64
+                }
+            }
+            // Both `classDef hot` (node A) and `style D` (node D) must retain custom fill, border, and text colors.
+            assert custom_fill_count >= 2u64
+            assert custom_border_count >= 2u64
+            assert custom_label_count >= 2u64
+            assert saw_themed_change
+        }
+
+        // Round-trip Light -> Dark must restore exact Dark parity as well.
+        recolor_mermaid_scene(mut scene, true)
+        assert_mmd_scene_colors_eq(scene, fresh_dark)
+    }
+}

@@ -1,0 +1,163 @@
+namespace bmd
+
+// ============================================================================
+// Shared Test Harness Helpers
+//   Reusable headless GUI, substring, Mermaid geometry, math overlap, and
+//   SVG pixel-audit helpers shared across `tests/*_tests.blood`.
+// ============================================================================
+
+priv fn open_headless_scene(dark: bool, width: f32, height: f32) -> (ui.Window, ui.Scene<GuiMsg>) {
+    let theme = if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let sh = ui.Window.headless(theme)
+    let sc = ui.Scene.open<GuiMsg>(512u64, width, height)
+    sc.prefer(.Instant)
+    (move sh, move sc)
+}
+
+priv fn make_viewer_state(move title: str, move path: str, move src: str, dark: bool) -> ViewerState {
+    ViewerState.from_source(
+        move title,
+        move path,
+        move src,
+        ViewerOptions { dark, watch_enabled: false, defer_file_scan: false },
+        .None,
+        Vec.new<DocFile>(),
+    )
+}
+
+priv fn step_viewer(state: ViewerState, mut sh: ui.Window, mut sc: ui.Scene<GuiMsg>) {
+    let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+}
+
+priv fn count_substr(haystack: str, needle: str) -> u64 {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let n = nb.len()
+    if n == 0u64 || n > hb.len() { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos + n <= hb.len() {
+        if hb[pos..(pos + n)] == nb {
+            count = count + 1u64
+            pos = pos + n
+        } else {
+            pos = pos + 1u64
+        }
+    }
+    count
+}
+
+priv fn ui_color_eq(a: ui.Color, b: ui.Color) -> bool {
+    a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
+}
+
+// --- Mermaid Scene Geometry Helpers ---
+
+priv fn mmd_scene_has_label_substr(scene: MmdScene, needle: str) -> bool {
+    for i in 0u64..scene.labels.len() {
+        if scene.labels[i].text.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mmd_is_sub_ancestor(subs: [MmdSubGeom], anc: u64, child: u64) -> bool {
+    let cur = subs[child].parent
+    let hops: u32 = 0u32
+    while cur is .Some(p) && hops < 32u32 {
+        if p == anc { return true }
+        cur = subs[p].parent
+        hops = hops + 1u32
+    }
+    false
+}
+
+priv fn assert_mmd_scene_invariants(scene: MmdScene) {
+    assert scene.width > 40.0 && scene.height > 30.0
+    assert !scene.labels.is_empty()
+    assert !scene.fills.is_empty() || !scene.tris.is_empty()
+
+    // No two nodes may overlap.
+    let nn = scene.nodes.len()
+    for i in 0u64..nn {
+        let a = scene.nodes[i].rect
+        assert a.w > 0.0 && a.h > 0.0
+        assert a.x >= -1.0 && a.y >= -1.0
+        assert a.right() <= scene.width + 1.0 && a.bottom() <= scene.height + 1.0
+        for j in (i + 1u64)..nn {
+            assert !MmdRect.overlaps(a, scene.nodes[j].rect, 0.5)
+        }
+    }
+
+    // No two non-nested subgraphs may overlap.
+    let ns = scene.subgraphs.len()
+    for i in 0u64..ns {
+        let a = scene.subgraphs[i].rect
+        assert a.w > 0.0 && a.h > 0.0
+        for j in (i + 1u64)..ns {
+            if mmd_is_sub_ancestor(scene.subgraphs.view_of(), i, j) || mmd_is_sub_ancestor(scene.subgraphs.view_of(), j, i) {
+                continue
+            }
+            assert !MmdRect.overlaps(a, scene.subgraphs[j].rect, 0.5)
+        }
+    }
+
+    // Every label must have valid finite bounds inside the scene canvas.
+    for i in 0u64..scene.labels.len() {
+        let lbl = scene.labels[i]
+        assert lbl.w > 0.0 && lbl.h > 0.0
+        assert lbl.x >= -8.0 && lbl.y >= -8.0
+        assert lbl.x + lbl.w <= scene.width + 8.0 && lbl.y + lbl.h <= scene.height + 8.0
+    }
+}
+
+// --- Math Layout Overlap Helpers ---
+
+priv fn is_big_nary_op(cp: u32) -> bool {
+    cp == 0x2211u32
+        || cp == 0x220Fu32
+        || (cp >= 0x222Bu32 && cp <= 0x222Eu32)
+        || (cp >= 0x22C0u32 && cp <= 0x22C3u32)
+        || (cp >= 0x2A00u32 && cp <= 0x2A06u32)
+}
+
+priv fn audit_math_box_no_overlap(mb: math.tex.MathBox, base_size: f32) {
+    assert std.f32.is_finite(mb.width) && mb.width >= 0.0
+    assert std.f32.is_finite(mb.height) && std.f32.is_finite(mb.depth)
+    let n = mb.items.len()
+    for i in 0u64..n {
+        if mb.items[i] is .Glyph { x: ax, y: ay, size: asz, codepoint: acp, .. } {
+            assert std.f32.is_finite(ax) && std.f32.is_finite(ay) && std.f32.is_finite(asz) && asz > 0.0
+            if is_big_nary_op(acp) {
+                // Big operators must never blow up past 2.0x base size (catches 2.68x FallbackMetrics bug).
+                assert asz <= base_size * 2.0
+                let gm = bmd_math_glyph_metrics(acp)
+                let a_right = ax + gm.advance * asz
+                for j in 0u64..n {
+                    if i == j { continue }
+                    if mb.items[j] is .Glyph { x: bx, y: by, size: bsz, .. } {
+                        let min_sz = if asz < bsz { asz } else { bsz }
+                        let dy = if ay > by { ay - by } else { by - ay }
+                        // Same horizontal baseline band and placed to the right of `a`.
+                        if dy < min_sz * 0.35 && bx >= ax - 0.5 {
+                            assert bx >= a_right - 1.5
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- SVG Pixel Audit Helpers ---
+
+priv fn px_diff(a: u8, b: u8) -> u8 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn pixel_matches_bg(pixels: [u8], off: u64, bg: svg.Rgba8) -> bool {
+    px_diff(pixels[off], bg.r) <= 2u8
+        && px_diff(pixels[off + 1u64], bg.g) <= 2u8
+        && px_diff(pixels[off + 2u64], bg.b) <= 2u8
+}
