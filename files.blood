@@ -159,41 +159,39 @@ pub fn file_basename(path: str) -> str {
 pub fn demo_markdown() -> str {
     r#"# bmd — Native Markdown, Mermaid & LaTeX Viewer
 
-A **zero-Electron**, **zero-`unsafe`**, capability-sandboxed Markdown viewer written in **Blood**.
-Press **`t`** to toggle Dark / Light theme, **`s`** to toggle the sidebar, **`r`** to reload, and **`q`** to quit.
+A fast, native Markdown viewer written in **Blood**.
+Press **`t`** to toggle Dark / Light mode, **`s`** to toggle the sidebar, **`r`** to reload, and **`q`** to quit.
 
-> **Compiler-verified offline sandbox:** `bmd`'s `package.blood` omits `.Net` and `.Process`, so viewing an untrusted `README.md` can never phone home, load remote tracking pixels, or spawn shell commands.
+> **Offline by design:** `bmd` omits `.Net` and `.Process` in its capability manifest, so opening an untrusted Markdown file cannot make network requests or run shell commands.
 
-## Architecture Pipeline
+## How It Works
 
 ```mermaid
 flowchart LR
-    MD["Markdown Source"] --> Parser["pkg/md EventStream"]
-    Parser --> Text["Typography & GFM Tables"]
-    Parser --> Code["pkg/syntax Lexer"]
-    Parser --> Mmd["pkg/mermaid -> pkg/svg"]
-    Parser --> Tex["pkg/math.tex Layout"]
-    Text --> GPU["pkg/ui Native GPU Window"]
-    Code --> GPU
-    Mmd --> GPU
-    Tex --> GPU
+    MD["Markdown"] --> Parse["Parser"]
+    Parse --> Text["Typography & Tables"]
+    Parse --> Code["Syntax Highlighting"]
+    Parse --> Mmd["Mermaid Diagrams"]
+    Parse --> Tex["LaTeX Math"]
+    Text --> Win["Native Window"]
+    Code --> Win
+    Mmd --> Win
+    Tex --> Win
 ```
 
-## Native LaTeX Math
+## LaTeX Math
 
-Quadratic formula laid out via TeXbook Appendix G box-and-glue geometry (`pkg/math.tex`):
+Display math works with both `$$...$$` and fenced `math` blocks:
 
 $$
 x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}
 $$
 
-And Gaussian integral & Euler's identity:
-
 ```math
 \int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}
 ```
 
-## Syntax Highlighting (`pkg/syntax`)
+## Syntax Highlighting
 
 ```blood
 namespace demo
@@ -214,20 +212,20 @@ fn main() {
 }
 ```
 
-## Feature Checklist & Comparison
+## Features at a Glance
 
-- [x] Native GPU window via `pkg/ui` (macOS / Linux / Windows)
-- [x] Live reload on file save (handles atomic editor renames)
-- [x] Mermaid diagrams rasterized offline via `pkg/mermaid` + `pkg/svg`
-- [x] LaTeX display math via `pkg/math.tex`
-- [x] Terminal ANSI mode (`bmd -t`) and standalone HTML export (`bmd --html`)
-- [ ] Zero Electron, zero Chromium, zero `unsafe`
+- [x] Native desktop window with Dark and Light themes
+- [x] Automatic live reload on save
+- [x] Local Mermaid diagram rendering
+- [x] Native LaTeX display math
+- [x] Terminal ANSI mode (`bmd -t`) and HTML export (`bmd --html`)
+- [ ] Open your own Markdown file or folder with `bmd ./docs`
 
-| Viewer | Runtime | Mermaid + LaTeX | Network Sandbox |
+| Mode | Command | Diagrams & Math | Offline |
 | --- | --- | :---: | :---: |
-| **bmd** | Native Blood | Yes | Compiler-enforced |
-| glow | Go (Terminal) | No | Process-level |
-| VS Code / Obsidian | Electron (~300 MB) | Plugin / JS | None |
-| grip | Python + Browser | JS CDN | None |
+| Desktop window | `bmd README.md` | Yes | Yes |
+| Folder browser | `bmd ./docs` | Yes | Yes |
+| Terminal ANSI | `bmd -t README.md` | Text | Yes |
+| Standalone HTML | `bmd --html README.md` | Inline SVG | Yes |
 "#
 }

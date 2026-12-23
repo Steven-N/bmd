@@ -1,28 +1,30 @@
 # bmd — Interactive Demo
 
-Welcome to **bmd**, a native Markdown, Mermaid, and LaTeX viewer written in **Blood** with zero Electron, zero Chromium, zero `unsafe`, and a compiler-enforced offline sandbox.
+Welcome to **bmd**, a native Markdown viewer with built-in Mermaid diagrams, LaTeX math, syntax highlighting, and live reload.
 
-> Try editing this file in Neovim, Helix, or VS Code while `bmd DEMO.md` is open—it reloads live on save, including atomic rename-on-save!
+> Try editing and saving this file in your editor while `bmd DEMO.md` is open — the window refreshes automatically while keeping your place.
 
-## Live Mermaid Flowcharts
+## Mermaid Diagrams
+
+Diagrams are laid out and rendered locally, and automatically switch palettes when you press **`t`**:
 
 ```mermaid
 flowchart TD
-    Edit["Save .md in Editor"] --> Watch["std.sys.Fs.lstat (250ms)"]
-    Watch --> Parse["pkg/md EventStream"]
-    Parse --> Layout["Typography · Tables · Lists"]
-    Parse --> Syntax["pkg/syntax Lexer"]
-    Parse --> Mmd["pkg/mermaid -> pkg/svg"]
-    Parse --> Math["pkg/math.tex Appendix G"]
-    Layout --> Window["pkg/ui Native GPU Window"]
-    Syntax --> Window
-    Mmd --> Window
+    Edit["Edit .md File"] --> Reload["Live Reload"]
+    Reload --> Parse["Parse Markdown"]
+    Parse --> Text["Typography & Tables"]
+    Parse --> Code["Syntax Highlighting"]
+    Parse --> Diagram["Mermaid -> SVG"]
+    Parse --> Math["LaTeX Math"]
+    Text --> Window["Native Window"]
+    Code --> Window
+    Diagram --> Window
     Math --> Window
 ```
 
-## Native LaTeX Equations
+## LaTeX Equations
 
-Displayed natively via `pkg/math.tex` (`FallbackMetrics`) + `pkg/ui` GPU text & rule primitives:
+Both `$$...$$` display blocks and fenced `math` / `latex` blocks are supported:
 
 $$
 \nabla \times \mathbf{E} = -\frac{\partial \mathbf{B}}{\partial t}
@@ -32,7 +34,7 @@ $$
 f(x) = \sum_{n=0}^{\infty} \frac{f^{(n)}(a)}{n!}(x - a)^n
 ```
 
-## Syntax-Highlighted Code Blocks
+## Syntax Highlighting
 
 ```blood
 namespace example
@@ -58,19 +60,17 @@ def quicksort(xs: list[int]) -> list[int]:
     )
 ```
 
-## Task Lists & GFM Tables
+## Shortcuts, Links & Tables
 
-- [x] Press **`t`** to toggle Dark / Light theme (Mermaid diagrams re-render to match!)
+- [x] Press **`t`** to toggle Dark and Light mode
 - [x] Press **`s`** or **`Cmd+B`** to toggle the Files & Outline sidebar
-- [x] Press **`r`** or **`Cmd+R`** to force reload
-- [x] Click relative links like [README.md](./README.md) to navigate in-app (`Backspace` goes back)
-- [ ] Enjoy zero Electron overhead
+- [x] Press **`r`** or **`Cmd+R`** to reload manually
+- [x] Click relative links like [README.md](./README.md) to open them in-app (`Backspace` returns)
+- [ ] Try editing a diagram or equation above and saving
 
-| Feature | Engine | Capability |
+| Mode | Command | Best for |
 | --- | --- | --- |
-| GFM Parsing & ANSI | `pkg/md` | Pure (`caps: []`) |
-| Mermaid Diagrams | `pkg/mermaid` + `pkg/svg` | Pure (`caps: []`) |
-| LaTeX Math | `pkg/math.tex` | Pure (`caps: []`) |
-| Syntax Highlighting | `pkg/syntax` | Pure (`caps: []`) |
-| Fuzzy File Filter | `pkg/fuzzy` | Pure (`caps: []`) |
-| Native Window | `pkg/ui` + `pkg/ui.app` | No `.Net`, No `.Process` |
+| Desktop window | `bmd DEMO.md` | Reading docs with diagrams, math, and live reload |
+| Folder browser | `bmd ./docs` | Navigating a repo's Markdown files with fuzzy search |
+| Terminal ANSI | `bmd -t DEMO.md` | Quick previews over SSH or piped from stdin |
+| Standalone HTML | `bmd --html DEMO.md` | Sharing a single HTML file with inlined Mermaid SVGs |

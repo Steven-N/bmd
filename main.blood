@@ -80,13 +80,13 @@ pub fn parse_cli_args(args: [str]) -> Result<CliConfig, str> {
 }
 
 pub fn help_text() -> str {
-    "bmd ${VERSION} — Native Markdown, Mermaid & LaTeX viewer (zero Electron, zero unsafe, offline)
+    "bmd ${VERSION} — Native Markdown, Mermaid & LaTeX viewer
 
 USAGE:
   bmd [OPTIONS] [FILE | DIR | -]
 
 MODES:
-  (default)        Open native GPU desktop window with live reload
+  (default)        Open native desktop window with live reload
   -t, --term       Render ANSI-styled Markdown to stdout (great for SSH / pipes)
   --html           Export standalone HTML5 with inlined Mermaid SVGs to stdout
   --mermaid        Render a Mermaid diagram (.mmd) directly to SVG on stdout

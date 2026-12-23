@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  check-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-15
+          - name: linux-x86_64
+            os: ubuntu-24.04
+
+    name: Check, test & build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libharfbuzz-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libdbus-1-dev
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages, check, test, and lint
+        run: |
+          blood --version
+          blood pkg fetch
+          blood check
+          blood test
+          blood lint doc.blood media.blood files.blood gui.blood main.blood bmd_tests.blood
+
+      - name: Build and smoke-test binary
+        run: |
+          blood build bmd.main --opt 3 -o bmd
+          ls -lh bmd
+          ./bmd --version
+          ./bmd -t DEMO.md > /dev/null
+          ./bmd --html DEMO.md | grep -q "<svg"
