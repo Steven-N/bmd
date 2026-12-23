@@ -13,8 +13,8 @@ pub enum MediaAsset {
 }
 
 pub enum MermaidAsset {
-    Ready { scene: mermaid.Scene }
-    Failed { message: str }
+    Ready { scene: MmdScene }
+    Failed { title: str, message: str, preview: str, is_error: bool }
 }
 
 pub enum MathAsset {
@@ -22,26 +22,16 @@ pub enum MathAsset {
     Failed { message: str }
 }
 
-/// Lay out a Mermaid diagram into an engine-neutral `mermaid.Scene` for native GPU vector & text rendering.
+/// Lay out a Mermaid diagram into an `MmdScene` for native Z-ordered GPU vector & text rendering.
 pub fn layout_mermaid_block(source: str, dark: bool, max_width: f32) -> MermaidAsset {
-    let base_style = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
-    let style = mermaid.Style { max_width, ..base_style }
-    try {
-        let diag = mermaid.parse(source)?
-        let scene = mermaid.layout(diag, style)?
-        .Ready { scene: move scene }
-    } catch {
-        e => .Failed { message: "Mermaid diagram error (line ${e.line()}, col ${e.col()})" }
-    }
+    layout_mermaid_scene(source, dark, max_width)
 }
 
 /// Render a Mermaid diagram directly to standalone SVG markup (used by `--mermaid` and `--html`).
 pub fn mermaid_to_svg(source: str, dark: bool) -> Result<str, str> {
-    let style = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
-    try {
-        .Ok(mermaid.render_svg(source, style)?)
-    } catch {
-        e => .Err("mermaid error at line ${e.line()}, col ${e.col()}")
+    match layout_mermaid_scene(source, dark, 780.0) {
+        .Ready { scene } => .Ok(mmd_scene_to_svg(scene, dark))
+        .Failed { message, .. } => .Err(move message)
     }
 }
 

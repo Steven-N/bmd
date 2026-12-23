@@ -17,8 +17,10 @@ pub struct InlineRun {
     pub href: str
 }
 
+@derive(Copy)
 pub struct StyledSpan {
-    pub text: str
+    pub start: u64
+    pub end: u64
     pub tone: syntax.Tone
 }
 
@@ -70,8 +72,19 @@ pub struct Document {
     pub code_count: u64
 }
 
-fn trim_ascii_str(s: str) -> str {
-    let b: [u8] = s
+@inline
+fn is_ascii_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+@inline
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+@inline
+@overflow(wrap)
+fn trim_ascii_bounds(b: [u8]) -> (u64, u64) {
     let lo: u64 = 0u64
     let hi: u64 = b.len()
     while lo < hi && is_ascii_ws(b[lo]) {
@@ -80,83 +93,208 @@ fn trim_ascii_str(s: str) -> str {
     while hi > lo && is_ascii_ws(b[hi - 1u64]) {
         hi = hi - 1u64
     }
-    s[lo..hi].clone()
+    (lo, hi)
 }
 
-fn is_ascii_ws(c: u8) -> bool {
-    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
-}
-
-fn first_word_lower(s: str) -> str {
-    let trimmed = trim_ascii_str(s)
-    let b: [u8] = trimmed
-    let out = std.bytes.Bytes.new()
+@inline
+fn has_non_ws_bytes(b: [u8]) -> bool {
     for i in 0u64..b.len() {
-        let c = b[i]
+        if !is_ascii_ws(b[i]) {
+            return true
+        }
+    }
+    false
+}
+
+fn bytes_trimmed_to_str(b: [u8]) -> str {
+    let (lo, hi) = trim_ascii_bounds(b)
+    if lo >= hi { return "" }
+    try {
+        std.text.from_utf8_slice(b[lo..hi])?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b[lo..hi])
+    }
+}
+
+fn bytes_to_str_fast(b: [u8]) -> str {
+    if b.is_empty() { return "" }
+    try {
+        std.text.from_utf8_slice(b)?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b)
+    }
+}
+
+@overflow(wrap)
+fn info_first_word_bounds(b: [u8]) -> (u64, u64) {
+    let (lo, hi) = trim_ascii_bounds(b)
+    let end = lo
+    while end < hi {
+        let c = b[end]
         if is_ascii_ws(c) || c == 123u8 || c == 44u8 {
             break
         }
-        if c >= 65u8 && c <= 90u8 {
-            out.push_byte(c + 32u8)
-        } else {
-            out.push_byte(c)
+        end = end + 1u64
+    }
+    (lo, end)
+}
+
+@inline
+fn eq_ascii_ci(b: [u8], lo: u64, hi: u64, lit: [u8]) -> bool {
+    if hi - lo != lit.len() { return false }
+    for i in 0u64..lit.len() {
+        if ascii_lower(b[lo + i]) != lit[i] {
+            return false
         }
     }
-    std.text.from_utf8_lossy(out.view_of())
+    true
 }
 
-fn is_mermaid_lang(lang: str) -> bool {
-    lang == "mermaid" || lang == "mmd"
+fn is_mermaid_info_bytes(info: [u8]) -> bool {
+    let (lo, hi) = info_first_word_bounds(info)
+    eq_ascii_ci(info, lo, hi, "mermaid") || eq_ascii_ci(info, lo, hi, "mmd")
 }
 
-fn is_math_lang(lang: str) -> bool {
-    lang == "math" || lang == "latex" || lang == "tex"
+fn is_math_info_bytes(info: [u8]) -> bool {
+    let (lo, hi) = info_first_word_bounds(info)
+    eq_ascii_ci(info, lo, hi, "math")
+        || eq_ascii_ci(info, lo, hi, "latex")
+        || eq_ascii_ci(info, lo, hi, "tex")
 }
 
-/// Returns the inner LaTeX source if `text` is a display math block (`$$...$$`).
-pub fn extract_display_math(text: str) -> Option<str> {
-    let t = trim_ascii_str(text)
-    if t.len() >= 5u64 && t.starts_with("$$") && t.ends_with("$$") {
-        let inner = trim_ascii_str(t[2u64..(t.len() - 2u64)])
-        if !inner.is_empty() {
-            return .Some(move inner)
+fn first_word_lower_bytes(info: [u8]) -> str {
+    let (lo, hi) = info_first_word_bounds(info)
+    if lo >= hi { return "" }
+    let n = hi - lo
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in lo..hi {
+        out.push_byte(ascii_lower(info[i]))
+    }
+    out.into_str_lossy()
+}
+
+/// Returns the inner LaTeX source if `b` is a display math block (`$$...$$`).
+fn extract_display_math_bytes(b: [u8]) -> Option<str> {
+    let (lo, hi) = trim_ascii_bounds(b)
+    if hi - lo >= 5u64 && b[lo] == '$' && b[hi - 1u64] == '$' {
+        let double_dollar = b[lo + 1u64] == '$' && b[hi - 2u64] == '$'
+        let single_multiline = b[lo + 1u64] == '\n' && b[hi - 2u64] == '\n'
+        if double_dollar || single_multiline {
+            let inner = b[(lo + 2u64)..(hi - 2u64)]
+            let (ilo, ihi) = trim_ascii_bounds(inner)
+            if ilo < ihi {
+                return .Some(bytes_to_str_fast(inner[ilo..ihi]))
+            }
         }
     }
     .None
 }
 
+@inline
+fn looks_like_display_math(b: [u8]) -> bool {
+    let (lo, hi) = trim_ascii_bounds(b)
+    hi - lo >= 5u64 && b[lo] == '$' && b[hi - 1u64] == '$'
+}
+
+/// Returns the inner LaTeX source if `text` is a display math block (`$$...$$`).
+pub fn extract_display_math(text: str) -> Option<str> {
+    let b: [u8] = text
+    extract_display_math_bytes(b)
+}
+
+@inline
+fn tone_merge_group(tone: syntax.Tone) -> u8 {
+    match tone {
+        .Plain | .Space | .Variable => 0u8
+        .Keyword => 1u8
+        .StringLit => 2u8
+        .Comment => 3u8
+        .Number | .Constant => 4u8
+        .Type => 5u8
+        .Function => 6u8
+        .Property | .Parameter => 7u8
+        .Operator | .Punctuation => 8u8
+        .Addition => 9u8
+        .Deletion => 10u8
+        .Info => 11u8
+    }
+}
+
+@overflow(wrap)
 fn lex_code_block(lang: str, raw: str) -> Vec<CodeLine> {
-    let result = Vec.new<CodeLine>()
+    let rb: [u8] = raw
+    let n = rb.len()
+    // Estimate line count to minimize result Vec reallocations.
+    let est_lines = (n >> 5u64) + 4u64
+    let result = Vec.with_capacity<CodeLine>(est_lines)
     let lexer = syntax.start(lang)
-    let lines = raw.lines()
-    let spans_buf = Vec.new<syntax.Span>()
-    for line in lines {
+    let spans_buf = Vec.with_capacity<syntax.Span>(32u64)
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(rb, pos, n, '\n')
+        let line_end = if nl > pos && rb[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        let line: view str = raw[pos..line_end]
+        let line_len = line_end - pos
         syntax.lex_line(mut lexer, line, mut spans_buf)
-        let styled = Vec.new<StyledSpan>()
+        let styled = Vec.with_capacity<StyledSpan>(if spans_buf.len() > 8u64 { 8u64 } else { spans_buf.len() + 1u64 })
         if spans_buf.is_empty() {
-            styled.push(StyledSpan { text: line.clone(), tone: .Plain })
+            if line_len > 0u64 {
+                styled.push(StyledSpan { start: pos, end: line_end, tone: .Plain })
+            }
         } else {
-            for sp in spans_buf {
-                if sp.start < sp.end && sp.end <= line.len() {
-                    let piece = line[sp.start..sp.end].clone()
-                    styled.push(StyledSpan { text: move piece, tone: sp.tone })
+            let has_cur = false
+            let cur_start: u64 = 0u64
+            let cur_end: u64 = 0u64
+            let cur_tone = syntax.Tone.Plain
+            let cur_group: u8 = 0u8
+            let cur_is_space = false
+            for i in 0u64..spans_buf.len() {
+                let sp = spans_buf[i]
+                if sp.start >= sp.end || sp.end > line_len { continue }
+                let s = pos + sp.start
+                let e = pos + sp.end
+                let is_sp = sp.tone == syntax.Tone.Space
+                let grp = tone_merge_group(sp.tone)
+                if !has_cur {
+                    has_cur = true
+                    cur_start = s
+                    cur_end = e
+                    cur_tone = sp.tone
+                    cur_group = grp
+                    cur_is_space = is_sp
+                } else if s == cur_end && is_sp {
+                    // Spaces have invisible ink: coalesce into the preceding token.
+                    cur_end = e
+                } else if s == cur_end && cur_is_space {
+                    // Leading spaces coalesce into the first visible token on the line.
+                    cur_end = e
+                    cur_tone = sp.tone
+                    cur_group = grp
+                    cur_is_space = false
+                } else if s == cur_end && grp == cur_group {
+                    cur_end = e
+                } else {
+                    styled.push(StyledSpan { start: cur_start, end: cur_end, tone: cur_tone })
+                    cur_start = s
+                    cur_end = e
+                    cur_tone = sp.tone
+                    cur_group = grp
+                    cur_is_space = is_sp
                 }
+            }
+            if has_cur {
+                styled.push(StyledSpan { start: cur_start, end: cur_end, tone: cur_tone })
             }
         }
         result.push(CodeLine { spans: move styled })
+        pos = if nl < n { nl + 1u64 } else { n }
     }
     result
 }
 
 struct InlineCollector {
-    runs: Vec<InlineRun>
     plain: std.bytes.Bytes
     links: Vec<str>
-    bold: u64
-    italic: u64
-    strike: u64
-    link_href: str
-    in_link: bool
     image_count: u64
     sole_image_dest: str
     sole_image_alt: std.bytes.Bytes
@@ -166,14 +304,8 @@ struct InlineCollector {
 
 fn InlineCollector.new() -> InlineCollector {
     InlineCollector {
-        runs: Vec.new<InlineRun>()
-        plain: std.bytes.Bytes.new()
+        plain: std.bytes.Bytes.with_capacity(256u64)
         links: Vec.new<str>()
-        bold: 0u64
-        italic: 0u64
-        strike: 0u64
-        link_href: ""
-        in_link: false
         image_count: 0u64
         sole_image_dest: ""
         sole_image_alt: std.bytes.Bytes.new()
@@ -182,100 +314,60 @@ fn InlineCollector.new() -> InlineCollector {
     }
 }
 
-fn InlineCollector.current_style(c: InlineCollector) -> InlineStyle {
-    if c.in_link { return .Link }
-    if c.strike > 0u64 { return .Strike }
-    if c.bold > 0u64 && c.italic > 0u64 { return .BoldItalic }
-    if c.bold > 0u64 { return .Bold }
-    if c.italic > 0u64 { return .Italic }
-    .Plain
-}
-
-fn InlineCollector.push_run(mut c: InlineCollector, text: str, style: InlineStyle, href: str) {
-    if text.is_empty() { return }
-    let n = c.runs.len()
-    if n > 0u64 {
-        let last = c.runs[n - 1u64]
-        if last.style == style && last.href == href {
-            c.runs[n - 1u64].text.push(text)
-            return
-        }
-    }
-    c.runs.push(InlineRun { text: text.clone(), style, href: href.clone() })
+fn InlineCollector.reset(mut c: InlineCollector) {
+    c.plain.clear()
+    c.links.clear()
+    c.image_count = 0u64
+    c.sole_image_dest = ""
+    c.sole_image_alt.clear()
+    c.in_image = false
+    c.non_image_text = false
 }
 
 fn InlineCollector.on_event(mut c: InlineCollector, ev: md.Inline) {
     match ev {
         .Text { text } => {
-            let s = std.text.from_utf8_lossy(text)
             if c.in_image {
-                c.sole_image_alt.push_str(s)
+                c.sole_image_alt.push_bytes(text)
             } else {
-                if !trim_ascii_str(s).is_empty() {
+                if !c.non_image_text && has_non_ws_bytes(text) {
                     c.non_image_text = true
                 }
-                c.plain.push_str(s)
-                let st = c.current_style()
-                let href = if c.in_link { c.link_href.clone() } else { "" }
-                c.push_run(s, st, href)
+                c.plain.push_bytes(text)
             }
         }
         .Code { text } => {
-            let s = std.text.from_utf8_lossy(text)
             if c.in_image {
-                c.sole_image_alt.push_str(s)
+                c.sole_image_alt.push_bytes(text)
             } else {
                 c.non_image_text = true
-                c.plain.push_str(s)
-                c.push_run(s, .Code, "")
+                c.plain.push_bytes(text)
             }
         }
         .Html { text } => {
-            let s = std.text.from_utf8_lossy(text)
-            if !c.in_image && !trim_ascii_str(s).is_empty() {
+            if !c.in_image && has_non_ws_bytes(text) {
                 c.non_image_text = true
-                c.plain.push_str(s)
-                c.push_run(s, .Plain, "")
+                c.plain.push_bytes(text)
             }
         }
         .Autolink { text, .. } => {
-            let s = std.text.from_utf8_lossy(text)
             c.non_image_text = true
-            c.plain.push_str(s)
-            c.push_run(s, .Link, s)
+            c.plain.push_bytes(text)
         }
-        .Open { tag } => {
-            match tag {
-                .Strong => c.bold = c.bold + 1u64
-                .Em => c.italic = c.italic + 1u64
-                .Del => c.strike = c.strike + 1u64
-            }
-        }
-        .Close { tag } => {
-            match tag {
-                .Strong => if c.bold > 0u64 { c.bold = c.bold - 1u64 }
-                .Em => if c.italic > 0u64 { c.italic = c.italic - 1u64 }
-                .Del => if c.strike > 0u64 { c.strike = c.strike - 1u64 }
-            }
-        }
+        .Open { .. } | .Close { .. } | .EndLink => ()
         .Link { dest, .. } => {
-            let d = std.text.from_utf8_lossy(dest)
-            c.in_link = true
-            c.link_href = d.clone()
-            if !d.is_empty() && !c.links.contains(d) {
-                c.links.push(move d)
+            if !dest.is_empty() {
+                let d = bytes_to_str_fast(dest)
+                if !c.links.contains(d) {
+                    c.links.push(move d)
+                }
             }
-        }
-        .EndLink => {
-            c.in_link = false
-            c.link_href = ""
         }
         .Image { dest, .. } => {
-            let d = std.text.from_utf8_lossy(dest)
             c.in_image = true
             c.image_count = c.image_count + 1u64
             if c.image_count == 1u64 {
-                c.sole_image_dest = move d
+                c.sole_image_dest = bytes_to_str_fast(dest)
             }
         }
         .EndImage => {
@@ -283,32 +375,56 @@ fn InlineCollector.on_event(mut c: InlineCollector, ev: md.Inline) {
         }
         .Break { kind } => {
             if !c.in_image {
-                let s = match kind {
-                    .Soft => " "
-                    .Hard => "\n"
+                match kind {
+                    .Soft => c.plain.push_byte(' ')
+                    .Hard => c.plain.push_byte('\n')
                 }
-                c.plain.push_str(s)
-                let st = c.current_style()
-                c.push_run(s, st, "")
             }
         }
     }
 }
 
-fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
-    std.text.from_utf8_lossy(b.view_of())
+@inline
+@overflow(wrap)
+fn is_plain_inline_bytes(b: [u8]) -> bool {
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '*' || c == '_' || c == '~' || c == '`' || c == '[' || c == ']' || c == '!' || c == '\\' || c == '<' || c == '&' || c == '\n' || c == '\r' {
+            return false
+        }
+    }
+    true
 }
 
-fn parse_cell_plain(mut inlines: md.Inlines, raw_cell: [u8]) -> str {
-    let col = InlineCollector.new()
-    inlines.parse_cell(raw_cell) { ev => col.on_event(ev) }
-    trim_ascii_str(bytes_to_str_lossy(col.plain))
+fn parse_cell_plain(mut inlines: md.Inlines, mut scratch: std.bytes.Bytes, raw_cell: [u8]) -> str {
+    if is_plain_inline_bytes(raw_cell) {
+        return bytes_trimmed_to_str(raw_cell)
+    }
+    scratch.clear()
+    inlines.parse_cell(raw_cell) { ev =>
+        match ev {
+            .Text { text } | .Code { text } | .Autolink { text, .. } => scratch.push_bytes(text)
+            .Html { text } => {
+                if has_non_ws_bytes(text) {
+                    scratch.push_bytes(text)
+                }
+            }
+            .Break { kind } => {
+                match kind {
+                    .Soft => scratch.push_byte(' ')
+                    .Hard => scratch.push_byte('\n')
+                }
+            }
+            _ => ()
+        }
+    }
+    bytes_trimmed_to_str(scratch.view_of())
 }
 
 /// Parse a Markdown document into renderable blocks, pre-lexed code, Mermaid/LaTeX nodes, and TOC.
 pub fn parse_document(src: str) -> Document {
-    let blocks = Vec.new<DocBlock>()
-    let headings = Vec.new<HeadingEntry>()
+    let blocks = Vec.with_capacity<DocBlock>(64u64)
+    let headings = Vec.with_capacity<HeadingEntry>(16u64)
     let mermaid_count: u64 = 0u64
     let math_count: u64 = 0u64
     let image_count: u64 = 0u64
@@ -322,6 +438,9 @@ pub fn parse_document(src: str) -> Document {
     let item_has_para = false
 
     md.parse_events(src, md.Flavor.Document) { batch, mut inlines =>
+        let col = InlineCollector.new()
+        let cell_buf = std.bytes.Bytes.with_capacity(128u64)
+        let row_spans = Vec.with_capacity<md.Span>(16u64)
         for ev in batch.events {
             match ev {
                 .Quote { count } => {
@@ -359,9 +478,13 @@ pub fn parse_document(src: str) -> Document {
                 }
                 .Heading { level, text } => {
                     let slice = text.slice(batch.text)
-                    let col = InlineCollector.new()
-                    inlines.parse(slice) { iev => col.on_event(iev) }
-                    let plain = trim_ascii_str(bytes_to_str_lossy(col.plain))
+                    let plain = if is_plain_inline_bytes(slice) {
+                        bytes_trimmed_to_str(slice)
+                    } else {
+                        col.reset()
+                        inlines.parse(slice) { iev => col.on_event(iev) }
+                        bytes_trimmed_to_str(col.plain.view_of())
+                    }
                     let block_idx = blocks.len()
                     headings.push(HeadingEntry {
                         level
@@ -371,29 +494,58 @@ pub fn parse_document(src: str) -> Document {
                     blocks.push(DocBlock.Heading {
                         level
                         text: move plain
-                        runs: move col.runs
+                        runs: Vec.new<InlineRun>()
                     })
                 }
                 .Para { text, .. } => {
                     let slice = text.slice(batch.text)
-                    let raw_text = std.text.from_utf8_lossy(slice)
-                    if extract_display_math(raw_text) is .Some(math_src) {
+                    let math_opt = if looks_like_display_math(slice) {
+                        extract_display_math(bytes_to_str_fast(slice))
+                    } else {
+                        Option<str>.None
+                    }
+                    if math_opt is .Some(math_src) {
                         math_count = math_count + 1u64
                         blocks.push(DocBlock.Math { source: move math_src })
+                    } else if is_plain_inline_bytes(slice) {
+                        let plain = bytes_trimmed_to_str(slice)
+                        if in_list_item && !item_has_para {
+                            item_has_para = true
+                            blocks.push(DocBlock.ListItem {
+                                depth: if list_depth > 0u64 { list_depth - 1u64 } else { 0u64 }
+                                ordered: cur_ordered
+                                ordinal: cur_ordinal
+                                task: cur_task
+                                text: move plain
+                                runs: Vec.new<InlineRun>()
+                                links: Vec.new<str>()
+                            })
+                        } else {
+                            blocks.push(DocBlock.Paragraph {
+                                text: move plain
+                                runs: Vec.new<InlineRun>()
+                                links: Vec.new<str>()
+                                quote_depth
+                            })
+                        }
                     } else {
-                        let col = InlineCollector.new()
+                        col.reset()
                         inlines.parse(slice) { iev => col.on_event(iev) }
                         if col.image_count == 1u64 && !col.non_image_text && !col.sole_image_dest.is_empty() {
                             let idx = image_count
                             image_count = image_count + 1u64
-                            let alt = trim_ascii_str(bytes_to_str_lossy(col.sole_image_alt))
+                            let alt = bytes_trimmed_to_str(col.sole_image_alt.view_of())
+                            let dest = move col.sole_image_dest
+                            col.sole_image_dest = ""
                             blocks.push(DocBlock.Image {
                                 index: idx
                                 alt: move alt
-                                dest: move col.sole_image_dest
+                                dest: move dest
                             })
                         } else {
-                            let plain = trim_ascii_str(bytes_to_str_lossy(col.plain))
+                            let plain = bytes_trimmed_to_str(col.plain.view_of())
+                            let links = move col.links
+                            col.links = Vec.new<str>()
                             if in_list_item && !item_has_para {
                                 item_has_para = true
                                 blocks.push(DocBlock.ListItem {
@@ -402,14 +554,14 @@ pub fn parse_document(src: str) -> Document {
                                     ordinal: cur_ordinal
                                     task: cur_task
                                     text: move plain
-                                    runs: move col.runs
-                                    links: move col.links
+                                    runs: Vec.new<InlineRun>()
+                                    links: move links
                                 })
                             } else {
                                 blocks.push(DocBlock.Paragraph {
                                     text: move plain
-                                    runs: move col.runs
-                                    links: move col.links
+                                    runs: Vec.new<InlineRun>()
+                                    links: move links
                                     quote_depth
                                 })
                             }
@@ -420,18 +572,19 @@ pub fn parse_document(src: str) -> Document {
                     blocks.push(DocBlock.Rule)
                 }
                 .Code { info, text } => {
-                    let info_str = std.text.from_utf8_lossy(info.slice(batch.text))
-                    let lang = first_word_lower(info_str)
-                    let body = std.text.from_utf8_lossy(text.slice(batch.text))
-                    if is_mermaid_lang(lang) {
+                    let info_slice = info.slice(batch.text)
+                    let text_slice = text.slice(batch.text)
+                    if is_mermaid_info_bytes(info_slice) {
                         let idx = mermaid_count
                         mermaid_count = mermaid_count + 1u64
-                        blocks.push(DocBlock.Mermaid { index: idx, source: move body })
-                    } else if is_math_lang(lang) {
+                        blocks.push(DocBlock.Mermaid { index: idx, source: bytes_to_str_fast(text_slice) })
+                    } else if is_math_info_bytes(info_slice) {
                         math_count = math_count + 1u64
-                        blocks.push(DocBlock.Math { source: trim_ascii_str(body) })
+                        blocks.push(DocBlock.Math { source: bytes_trimmed_to_str(text_slice) })
                     } else {
                         code_count = code_count + 1u64
+                        let lang = first_word_lower_bytes(info_slice)
+                        let body = bytes_to_str_fast(text_slice)
                         let lines = lex_code_block(lang, body)
                         blocks.push(DocBlock.Code {
                             lang: move lang
@@ -441,9 +594,9 @@ pub fn parse_document(src: str) -> Document {
                     }
                 }
                 .Raw { text } => {
-                    let raw_text = trim_ascii_str(std.text.from_utf8_lossy(text.slice(batch.text)))
-                    if !raw_text.is_empty() {
-                        if extract_display_math(raw_text) is .Some(math_src) {
+                    let slice = text.slice(batch.text)
+                    if looks_like_display_math(slice) {
+                        if extract_display_math(bytes_to_str_fast(slice)) is .Some(math_src) {
                             math_count = math_count + 1u64
                             blocks.push(DocBlock.Math { source: move math_src })
                         }
@@ -451,28 +604,30 @@ pub fn parse_document(src: str) -> Document {
                 }
                 .Table { text, layout } => {
                     let table_bytes = text.slice(batch.text)
-                    let headers = Vec.new<TableCell>()
                     let col_count = if layout.end >= layout.start { layout.end - layout.start } else { 0u64 }
+                    let headers = Vec.with_capacity<TableCell>(col_count)
                     for ci in layout.start..layout.end {
                         let tc = batch.columns[ci]
-                        let cell_txt = parse_cell_plain(mut inlines, tc.cell.slice(table_bytes))
+                        let cell_txt = parse_cell_plain(mut inlines, mut cell_buf, tc.cell.slice(table_bytes))
                         headers.push(TableCell { text: move cell_txt, align: tc.align })
                     }
                     let rows = Vec.new<TableRow>()
                     if layout.body <= table_bytes.len() {
-                        let body_slice = table_bytes[layout.body..table_bytes.len()]
-                        let body_str = std.text.from_utf8_lossy(body_slice)
-                        let row_spans = Vec.new<md.Span>()
-                        for line in body_str.lines() {
-                            let trimmed = trim_ascii_str(line)
-                            if trimmed.is_empty() { continue }
-                            let lb: [u8] = line
+                        let body = table_bytes[layout.body..table_bytes.len()]
+                        let bn = body.len()
+                        let pos: u64 = 0u64
+                        while pos < bn {
+                            let nl = std.bytes.find_byte(body, pos, bn, '\n')
+                            let line_end = if nl > pos && body[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+                            let lb = body[pos..line_end]
+                            pos = if nl < bn { nl + 1u64 } else { bn }
+                            if !has_non_ws_bytes(lb) { continue }
                             md.split_table_row(lb, mut row_spans)
-                            let cells = Vec.new<TableCell>()
+                            let cells = Vec.with_capacity<TableCell>(col_count)
                             for j in 0u64..col_count {
                                 let align = if j < headers.len() { headers[j].align } else { md.Align.None }
                                 let cell_txt = if j < row_spans.len() {
-                                    parse_cell_plain(mut inlines, row_spans[j].slice(lb))
+                                    parse_cell_plain(mut inlines, mut cell_buf, row_spans[j].slice(lb))
                                 } else {
                                     ""
                                 }
@@ -503,29 +658,44 @@ pub fn render_terminal(src: str, width: u64) -> str {
     md.to_ansi(src, cols)
 }
 
+@overflow(wrap)
 fn push_html_escaped(mut out: std.bytes.Bytes, s: str) {
     let b: [u8] = s
-    for i in 0u64..b.len() {
+    let n = b.len()
+    let run_start: u64 = 0u64
+    for i in 0u64..n {
         let c = b[i]
-        if c == 38u8 {
-            out.push_str("&amp;")
-        } else if c == 60u8 {
-            out.push_str("&lt;")
-        } else if c == 62u8 {
-            out.push_str("&gt;")
-        } else if c == 34u8 {
-            out.push_str("&quot;")
-        } else {
-            out.push_byte(c)
+        if c == 38u8 || c == 60u8 || c == 62u8 || c == 34u8 {
+            if i > run_start {
+                out.push_bytes(b[run_start..i])
+            }
+            if c == 38u8 {
+                out.push_str("&amp;")
+            } else if c == 60u8 {
+                out.push_str("&lt;")
+            } else if c == 62u8 {
+                out.push_str("&gt;")
+            } else {
+                out.push_str("&quot;")
+            }
+            run_start = i + 1u64
         }
     }
+    if run_start < n {
+        out.push_bytes(b[run_start..n])
+    }
+}
+
+fn has_fence_marker(src: str) -> bool {
+    let b: [u8] = src
+    let n = b.len()
+    std.bytes.find_byte(b, 0u64, n, '`') < n || std.bytes.find_byte(b, 0u64, n, '~') < n
 }
 
 /// Render Markdown to a standalone HTML5 document with inlined Mermaid SVGs.
 pub fn render_html_standalone(title: str, src: str, dark: bool) -> str {
     let body_html = md.to_html(src)
-    let doc = parse_document(src)
-    let out = std.bytes.Bytes.with_capacity(body_html.len() + 2048u64)
+    let out = std.bytes.Bytes.with_capacity(body_html.len() + 4096u64)
     let bg = if dark { "#0d1117" } else { "#ffffff" }
     let fg = if dark { "#e6edf3" } else { "#1f2328" }
     let muted = if dark { "#8b949e" } else { "#656d76" }
@@ -564,29 +734,39 @@ pub fn render_html_standalone(title: str, src: str, dark: bool) -> str {
     out.push_str(";border-radius:10px;padding:1rem;margin:1.25rem 0;text-align:center;overflow-x:auto;}\n</style>\n</head>\n<body>\n<main>\n")
     out.push_str(body_html)
 
-    if doc.mermaid_count > 0u64 {
-        let style = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
-        out.push_str("\n<section class=\"bmd-diagrams\">\n")
-        for blk in doc.blocks {
-            if blk is .Mermaid { source, .. } {
-                let rendered = try {
-                    mermaid.render_svg(source, style)?
-                } catch {
-                    e => "<!-- mermaid error at line ${e.line()}, col ${e.col()} -->"
-                }
-                if rendered.starts_with("<svg") {
-                    out.push_str("<div class=\"bmd-diagram\">")
-                    out.push_str(rendered)
-                    out.push_str("</div>\n")
-                } else {
-                    out.push_str(rendered)
-                    out.push_str("\n")
+    if has_fence_marker(src) {
+        let mermaid_seen: u64 = 0u64
+        md.parse_events(src, md.Flavor.Document) { batch, mut _ =>
+            for ev in batch.events {
+                if ev is .Code { info, text } {
+                    let info_slice = info.slice(batch.text)
+                    if is_mermaid_info_bytes(info_slice) {
+                        if mermaid_seen == 0u64 {
+                            out.push_str("\n<section class=\"bmd-diagrams\">\n")
+                        }
+                        mermaid_seen = mermaid_seen + 1u64
+                        let mmd_src = bytes_to_str_fast(text.slice(batch.text))
+                        match layout_mermaid_scene(mmd_src, dark, 780.0) {
+                            .Ready { scene } => {
+                                out.push_str("<div class=\"bmd-diagram\">")
+                                mmd_scene_write_svg(scene, dark, mut out)
+                                out.push_str("</div>\n")
+                            }
+                            .Failed { message, .. } => {
+                                out.push_str("<!-- ")
+                                push_html_escaped(mut out, message)
+                                out.push_str(" -->\n")
+                            }
+                        }
+                    }
                 }
             }
         }
-        out.push_str("</section>\n")
+        if mermaid_seen > 0u64 {
+            out.push_str("</section>\n")
+        }
     }
 
     out.push_str("\n</main>\n</body>\n</html>\n")
-    bytes_to_str_lossy(out)
+    out.into_str_lossy()
 }

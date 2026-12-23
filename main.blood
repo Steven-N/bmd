@@ -1,6 +1,6 @@
 namespace bmd
 
-pub const VERSION: str = "0.1.2"
+pub const VERSION: str = "0.2.0"
 
 @derive(Copy, Eq)
 pub enum OutputMode {
@@ -109,10 +109,10 @@ SHORTCUTS (GUI):
 }
 
 fn read_all_stdin() -> Result<str, str> needs { std.sys.Stdio } {
-    let buf = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
     try {
         while std.sys.Stdio.read_in(mut buf)? > 0u64 {}
-        .Ok(buf.to_str()?)
+        .Ok(buf.into_str()?)
     } catch {
         std.sys.IoError { .. } => .Err("failed reading stdin")
         std.Malformed { .. } => .Err("stdin is not valid UTF-8")
@@ -203,12 +203,14 @@ fn load_input_text(cfg: CliConfig) -> Result<(str, str, str, Vec<DocFile>, bool)
         std.sys.IoError { .. } => return .Err("cannot read file: ${cfg.target}")
         std.Malformed { .. } => return .Err("file is not valid UTF-8: ${cfg.target}")
     }
-    let name = file_basename(cfg.target)
+    let is_gui = cfg.mode is .Gui
+    let name = if is_gui || cfg.mode is .Html { file_basename(cfg.target) } else { "" }
     let initial = Vec.new<DocFile>()
-    if cfg.mode is .Gui {
+    if is_gui {
         initial.push(DocFile { path: cfg.target.clone(), rel: name.clone(), name: name.clone() })
     }
-    .Ok((move name, cfg.target.clone(), move src, move initial, cfg.mode is .Gui))
+    let path_out = if is_gui { cfg.target.clone() } else { "" }
+    .Ok((move name, move path_out, move src, move initial, is_gui))
 }
 
 pub fn main() -> u8 {

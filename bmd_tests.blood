@@ -295,3 +295,257 @@ test "stress tests examples/stress.md with 6 mermaid diagrams, 10 latex equation
         assert html.contains("<svg")
     }
 }
+
+test "scroll spy highlights the active heading as the viewport scrolls" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("examples/demo.md")?
+        let state = ViewerState.from_source(
+            "demo.md",
+            "examples/demo.md",
+            move src,
+            ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+            .None,
+            Vec.new<DocFile>(),
+        )
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let sc = ui.Scene.open<GuiMsg>(512u64, 1120.0, 780.0)
+        sc.prefer(.Instant)
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+
+        let scroll_id = ui.key("root").child("workspace").child("doc_scroll")
+        let first_h = state.doc.headings[0u64].block_index
+        assert state.active_heading_block == .Some(first_h)
+
+        // Simulate manual trackpad/wheel scroll halfway down the document.
+        let _ = sc.eph.scroll_by(scroll_id, 620.0, 4000.0, sc.now_ns)
+        sc.scroll_moved = true
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+        let changed = sync_active_heading_from_scroll(mut state, sc)
+        assert changed
+        assert state.active_heading_block != .Some(first_h)
+
+        // Scroll all the way back to top -> highlights first heading again.
+        let cur = sc.scroll_of(scroll_id)
+        let _ = sc.eph.scroll_by(scroll_id, 0.0 - cur, 4000.0, sc.now_ns)
+        sc.scroll_moved = true
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+        assert sync_active_heading_from_scroll(mut state, sc)
+        assert state.active_heading_block == .Some(first_h)
+    }
+}
+
+fn mmd_scene_has_label_substr(scene: MmdScene, needle: str) -> bool {
+    for i in 0u64..scene.labels.len() {
+        if scene.labels[i].text.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+fn mmd_is_sub_ancestor(subs: [MmdSubGeom], anc: u64, child: u64) -> bool {
+    let cur = subs[child].parent
+    let hops: u32 = 0u32
+    while cur is .Some(p) && hops < 32u32 {
+        if p == anc { return true }
+        cur = subs[p].parent
+        hops = hops + 1u32
+    }
+    false
+}
+
+fn assert_mmd_scene_invariants(scene: MmdScene) {
+    assert scene.width > 40.0 && scene.height > 30.0
+    assert !scene.labels.is_empty()
+    assert !scene.fills.is_empty() || !scene.tris.is_empty()
+
+    // No two nodes may overlap.
+    let nn = scene.nodes.len()
+    for i in 0u64..nn {
+        let a = scene.nodes[i].rect
+        assert a.w > 0.0 && a.h > 0.0
+        assert a.x >= -1.0 && a.y >= -1.0
+        assert a.right() <= scene.width + 1.0 && a.bottom() <= scene.height + 1.0
+        for j in (i + 1u64)..nn {
+            assert !MmdRect.overlaps(a, scene.nodes[j].rect, 0.5)
+        }
+    }
+
+    // No two non-nested subgraphs may overlap.
+    let ns = scene.subgraphs.len()
+    for i in 0u64..ns {
+        let a = scene.subgraphs[i].rect
+        assert a.w > 0.0 && a.h > 0.0
+        for j in (i + 1u64)..ns {
+            if mmd_is_sub_ancestor(scene.subgraphs.view_of(), i, j) || mmd_is_sub_ancestor(scene.subgraphs.view_of(), j, i) {
+                continue
+            }
+            assert !MmdRect.overlaps(a, scene.subgraphs[j].rect, 0.5)
+        }
+    }
+
+    // Every label must have valid finite bounds inside the scene canvas.
+    for i in 0u64..scene.labels.len() {
+        let lbl = scene.labels[i]
+        assert lbl.w > 0.0 && lbl.h > 0.0
+        assert lbl.x >= -8.0 && lbl.y >= -8.0
+        assert lbl.x + lbl.w <= scene.width + 8.0 && lbl.y + lbl.h <= scene.height + 8.0
+    }
+}
+
+test "all example mermaid diagrams lay out cleanly without overlaps or missing labels in dark and light modes" {
+    provide { std.sys.Host } {
+        let paths: [str; 3] = ["examples/demo.md", "examples/architecture.md", "examples/stress.md"]
+        for pi in 0u64..3u64 {
+            let text = std.sys.Fs.read_text(paths[pi])?
+            let doc = parse_document(text)
+            let di: u64 = 0u64
+            for blk in doc.blocks {
+                if blk is .Mermaid { source, .. } {
+                    di = di + 1u64
+                    for dark_i in 0u64..2u64 {
+                        let dark = dark_i == 0u64
+                        match layout_mermaid_block(source, dark, 760.0) {
+                            .Ready { scene } => {
+                                assert_mmd_scene_invariants(scene)
+                                if pi == 2u64 && di == 1u64 {
+                                    // 1.1 Multi-Subgraph Microservice Topology: 3 disjoint subgraphs, diamond, cylinders, pills.
+                                    assert scene.subgraphs.len() == 3u64
+                                    assert mmd_scene_has_label_substr(scene, "WAF")
+                                    assert mmd_scene_has_label_substr(scene, "Rate Limit")
+                                    assert mmd_scene_has_label_substr(scene, "Allowed")
+                                    assert mmd_scene_has_label_substr(scene, "Blocked")
+                                    assert mmd_scene_has_label_substr(scene, "Authentication")
+                                    assert mmd_scene_has_label_substr(scene, "Core Services")
+                                    assert mmd_scene_has_label_substr(scene, "Storage Layer")
+                                    assert mmd_scene_has_label_substr(scene, "Key Cache")
+                                    assert mmd_scene_has_label_substr(scene, "Event Broker")
+                                    assert mmd_scene_has_label_substr(scene, "Primary Postgres")
+                                    assert mmd_scene_has_label_substr(scene, "Columnar Store")
+                                    assert mmd_scene_has_label_substr(scene, "Read Replica")
+                                    assert mmd_scene_has_label_substr(scene, "Inverted Index")
+                                } else if pi == 2u64 && di == 2u64 {
+                                    assert mmd_scene_has_label_substr(scene, "Cache Hit?")
+                                    assert mmd_scene_has_label_substr(scene, "Yes")
+                                    assert mmd_scene_has_label_substr(scene, "No")
+                                } else if pi == 2u64 && di == 3u64 {
+                                    assert mmd_scene_has_label_substr(scene, "Higher Term Seen")
+                                    assert mmd_scene_has_label_substr(scene, "Higher Term Discovered")
+                                    assert mmd_scene_has_label_substr(scene, "Split Vote Timeout")
+                                } else if pi == 2u64 && di == 5u64 {
+                                    assert mmd_scene_has_label_substr(scene, "Cost-Based")
+                                    assert mmd_scene_has_label_substr(scene, "Small Build")
+                                    assert mmd_scene_has_label_substr(scene, "Pre-Sorted")
+                                } else if pi == 2u64 && di == 6u64 {
+                                    // 1.6 Horizontal Pipeline (LR) stays horizontal (wider than tall).
+                                    assert scene.width > scene.height
+                                }
+                            }
+                            .Failed { .. } => assert false
+                        }
+                    }
+                    let svg = mermaid_to_svg(source, true)
+                    assert svg is .Ok(s) && s.contains("<svg") && s.contains("</svg>")
+                }
+            }
+        }
+    }
+}
+
+test "lays out sequence, composite state, multi-shape graph LR, and structured fallbacks cleanly" {
+    // Sequence diagram with participants, activation bars, alt/else, self-message, and note.
+    let seq_src = "sequenceDiagram\n    participant C as Client\n    participant A as API Gateway\n    participant D as Database\n    C->>+A: POST /orders\n    A->>A: Validate JWT\n    alt Cache Hit\n        A-->>C: 200 Cached\n    else Cache Miss\n        A->>+D: INSERT order\n        Note over A,D: Serializable tx\n        D-->>-A: Order ID\n        A-->>-C: 201 Created\n    end\n"
+    match layout_mermaid_block(seq_src, true, 760.0) {
+        .Ready { scene } => {
+            assert_mmd_scene_invariants(scene)
+            assert scene.nodes.len() == 3u64
+            assert mmd_scene_has_label_substr(scene, "API Gateway")
+            assert mmd_scene_has_label_substr(scene, "POST /orders")
+            assert mmd_scene_has_label_substr(scene, "Serializable tx")
+            assert mmd_scene_has_label_substr(scene, "alt")
+        }
+        .Failed { .. } => assert false
+    }
+    assert layout_mermaid_block(seq_src, false, 760.0) is .Ready { .. }
+    assert mermaid_to_svg(seq_src, true) is .Ok(s) && s.contains("API Gateway")
+
+    // Composite state diagram collapses duplicate composite shadow node into unified subgraph.
+    let state_src = "stateDiagram-v2\n    [*] --> Idle\n    Idle --> Running : start\n    state Running {\n        Fetching --> Processing : data ready\n        Processing --> Done : commit\n    }\n    Running --> Failed : error\n    Failed --> Idle : retry\n    Running --> [*]\n"
+    match layout_mermaid_block(state_src, true, 760.0) {
+        .Ready { scene } => {
+            assert_mmd_scene_invariants(scene)
+            assert scene.subgraphs.len() == 1u64
+            assert scene.subgraphs[0u64].title == "Running"
+            // Must NOT spawn a duplicate leaf node named "Running".
+            for ni in 0u64..scene.nodes.len() {
+                assert scene.nodes[ni].key != "Running"
+            }
+            assert mmd_scene_has_label_substr(scene, "Idle")
+            assert mmd_scene_has_label_substr(scene, "Fetching")
+            assert mmd_scene_has_label_substr(scene, "Processing")
+            assert mmd_scene_has_label_substr(scene, "Done")
+            assert mmd_scene_has_label_substr(scene, "Failed")
+            assert mmd_scene_has_label_substr(scene, "retry")
+        }
+        .Failed { .. } => assert false
+    }
+
+    // Multi-shape graph LR with <br/> labels, stadium, diamond, hexagon, cylinder, double-circle.
+    let shapes_src = "graph LR\n    A([Start<br/>Here]) --> B{Check<br/>Policy}\n    B -->|Pass| C{{Verify}}\n    B -.->|Skip| D[(Archive)]\n    C ==> E(((Done)))\n    D --> E\n"
+    match layout_mermaid_block(shapes_src, true, 760.0) {
+        .Ready { scene } => {
+            assert_mmd_scene_invariants(scene)
+            assert scene.width > scene.height
+            assert mmd_scene_has_label_substr(scene, "Start")
+            assert mmd_scene_has_label_substr(scene, "Policy")
+            assert mmd_scene_has_label_substr(scene, "Verify")
+            assert mmd_scene_has_label_substr(scene, "Archive")
+            assert mmd_scene_has_label_substr(scene, "Done")
+            assert mmd_scene_has_label_substr(scene, "Pass")
+            assert mmd_scene_has_label_substr(scene, "Skip")
+        }
+        .Failed { .. } => assert false
+    }
+
+    // Empty fence, unsupported diagram type, and syntax error produce informative non-blank fallbacks.
+    match layout_mermaid_block("   \n  ", true, 760.0) {
+        .Failed { title, message, is_error, .. } => {
+            assert !is_error && !title.is_empty() && !message.is_empty()
+        }
+        .Ready { .. } => assert false
+    }
+    match layout_mermaid_block("erDiagram\n    USER ||--o{ ORDER : places\n", true, 760.0) {
+        .Failed { title, preview, is_error, .. } => {
+            assert !is_error && title.contains("erDiagram") && preview.contains("USER")
+        }
+        .Ready { .. } => assert false
+    }
+    match layout_mermaid_block("flowchart TD\n    A[Unclosed\n", true, 760.0) {
+        .Failed { message, preview, is_error, .. } => {
+            assert is_error && !message.is_empty() && preview.contains("Unclosed")
+        }
+        .Ready { .. } => assert false
+    }
+
+    // Render all edge-case blocks headlessly in Dark and Light modes (portable for macOS + Linux CI).
+    let combined = "# Edge Cases\n\n```mermaid\n$seq_src```\n\n```mermaid\n$state_src```\n\n```mermaid\n$shapes_src```\n\n```mermaid\n```\n\n```mermaid\nerDiagram\n    USER ||--o{ ORDER : places\n```\n\n```mermaid\nflowchart TD\n    A[Unclosed\n```\n"
+    provide { std.sys.MemFs } {
+        let state = ViewerState.from_source(
+            "edge.md",
+            "",
+            move combined,
+            ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+            .None,
+            Vec.new<DocFile>(),
+        )
+        assert state.mermaid_assets.len() == 6u64
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let sc = ui.Scene.open<GuiMsg>(512u64, 1120.0, 820.0)
+        sc.prefer(.Instant)
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+        let cmds = ui.Cmds.new<GuiMsg>()
+        handle_gui_msg(mut state, .ToggleTheme, mut cmds)
+        sc.invalidate()
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+    }
+}

@@ -106,20 +106,142 @@ pub fn palette_for(dark: bool) -> Palette {
     }
 }
 
-fn tone_color(pal: Palette, tone: syntax.Tone) -> ui.Color {
+@inline
+fn tone_style_index(tone: syntax.Tone) -> u64 {
     match tone {
-        .Keyword => pal.syn_keyword
-        .StringLit => pal.syn_string
-        .Comment => pal.syn_comment
-        .Number | .Constant => pal.syn_number
-        .Type => pal.syn_type
-        .Function => pal.syn_fn
-        .Property | .Parameter => pal.accent
-        .Operator | .Punctuation => pal.syn_op
-        .Addition => pal.syn_add
-        .Deletion => pal.syn_del
-        .Info => pal.muted
-        .Plain | .Space | .Variable => pal.text
+        .Plain | .Space | .Variable => 0u64
+        .Keyword => 1u64
+        .StringLit => 2u64
+        .Comment => 3u64
+        .Number | .Constant => 4u64
+        .Type => 5u64
+        .Function => 6u64
+        .Property | .Parameter => 7u64
+        .Operator | .Punctuation => 8u64
+        .Addition => 9u64
+        .Deletion => 10u64
+        .Info => 11u64
+    }
+}
+
+priv struct DocStyles {
+    body: ui.StyleId
+    quote_txt: ui.StyleId
+    rule: ui.StyleId
+    quote_box: ui.StyleId
+    quote_rail: ui.StyleId
+    check_done: ui.StyleId
+    bullet: ui.StyleId
+    err: ui.StyleId
+    err_txt: ui.StyleId
+    headings: [ui.StyleId; 5]
+    code_card: ui.StyleId
+    code_hdr: ui.StyleId
+    code_hdr_txt: ui.StyleId
+    syn: [ui.StyleId; 12]
+    mermaid_card: ui.StyleId
+    math_card: ui.StyleId
+    media_card: ui.StyleId
+    media_cap: ui.StyleId
+    link_pill: ui.StyleId
+    table_wrap: ui.StyleId
+    table_hdr_bg: ui.StyleId
+    table_row_even: ui.StyleId
+    table_row_odd: ui.StyleId
+    table_hdr_txt: ui.StyleId
+    table_cell_txt: ui.StyleId
+}
+
+priv fn intern_doc_styles(mut v: ui.View<GuiMsg>, pal: Palette) -> DocStyles {
+    let mono = ui.Font.sized(13.0, ui.FACE_MONO)
+    let surface_card = v.style(
+        ui.Style.plain()
+            .with_bg(pal.surface)
+            .with_border(1.0, pal.border)
+            .with_radius(10.0)
+    )
+    let err = v.style(
+        ui.Style.plain()
+            .with_bg(pal.danger_bg)
+            .with_border(1.0, pal.danger)
+            .with_radius(8.0)
+            .with_pad_xy(14.0, 10.0)
+    )
+    let err_txt = v.style(ui.Style.plain().with_color(pal.danger).with_font(ui.Font.sized(12.5, ui.FACE_MONO)))
+    DocStyles {
+        body: v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(15.0, ui.FACE_REGULAR)))
+        quote_txt: v.style(ui.Style.plain().with_color(pal.muted).with_font(ui.Font.sized(14.5, ui.FACE_REGULAR)))
+        rule: v.style(ui.Style.plain().with_bg(pal.border))
+        quote_box: v.style(
+            ui.Style.plain()
+                .with_bg(pal.surface)
+                .with_border(1.0, pal.border)
+                .with_radius(6.0)
+                .with_pad_xy(14.0, 10.0)
+        )
+        quote_rail: v.style(ui.Style.plain().with_bg(pal.quote_bar).with_radius(2.0))
+        check_done: v.style(ui.Style.plain().with_color(pal.success).with_font(ui.Font.sized(14.0, ui.FACE_BOLD)))
+        bullet: v.style(ui.Style.plain().with_color(pal.accent).with_font(ui.Font.sized(14.0, ui.FACE_SEMIBOLD)))
+        err
+        err_txt
+        headings: [
+            v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(28.0, ui.FACE_BOLD))),
+            v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(22.0, ui.FACE_BOLD))),
+            v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(18.0, ui.FACE_BOLD))),
+            v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(16.0, ui.FACE_BOLD))),
+            v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(14.5, ui.FACE_BOLD))),
+        ]
+        code_card: v.style(
+            ui.Style {
+                clip_children: true
+                ..ui.Style.plain()
+                    .with_bg(pal.code_bg)
+                    .with_border(1.0, pal.border)
+                    .with_radius(10.0)
+            }
+        )
+        code_hdr: v.style(ui.Style.plain().with_bg(pal.code_header).with_pad_xy(14.0, 6.0))
+        code_hdr_txt: v.style(ui.Style.plain().with_color(pal.muted).with_font(ui.Font.sized(11.0, ui.FACE_SEMIBOLD)))
+        syn: [
+            v.style(ui.Style.plain().with_color(pal.text).with_font(mono)),
+            v.style(ui.Style.plain().with_color(pal.syn_keyword).with_font(mono)),
+            v.style(ui.Style.plain().with_color(pal.syn_string).with_font(mono)),
+            v.style(ui.Style.plain().with_color(pal.syn_comment).with_font(mono)),
+            v.style(ui.Style.plain().with_color(pal.syn_number).with_font(mono)),
+            v.style(ui.Style.plain().with_color(pal.syn_type).with_font(mono)),
+            v.style(ui.Style.plain().with_color(pal.syn_fn).with_font(mono)),
+            v.style(ui.Style.plain().with_color(pal.accent).with_font(mono)),
+            v.style(ui.Style.plain().with_color(pal.syn_op).with_font(mono)),
+            v.style(ui.Style.plain().with_color(pal.syn_add).with_font(mono)),
+            v.style(ui.Style.plain().with_color(pal.syn_del).with_font(mono)),
+            v.style(ui.Style.plain().with_color(pal.muted).with_font(mono)),
+        ]
+        mermaid_card: surface_card
+        math_card: surface_card
+        media_card: surface_card
+        media_cap: v.style(ui.Style.plain().with_color(pal.muted).with_font(ui.Font.sized(11.5, ui.FACE_REGULAR)))
+        link_pill: v.style(
+            ui.Style.plain()
+                .with_bg(pal.accent_soft)
+                .with_color(pal.accent)
+                .with_border(1.0, pal.border)
+                .with_radius(6.0)
+                .with_pad_xy(8.0, 3.0)
+                .with_font(ui.Font.sized(11.5, ui.FACE_MEDIUM))
+        )
+        table_wrap: v.style(
+            ui.Style {
+                clip_children: true
+                ..ui.Style.plain()
+                    .with_border(1.0, pal.border)
+                    .with_radius(8.0)
+            }
+        )
+        table_hdr_bg: v.style(ui.Style.plain().with_bg(pal.surface_alt).with_pad_xy(10.0, 8.0))
+        table_row_even: v.style(ui.Style.plain().with_bg(pal.bg).with_pad_xy(10.0, 7.0))
+        table_row_odd: v.style(ui.Style.plain().with_bg(pal.surface).with_pad_xy(10.0, 7.0))
+        table_hdr_txt: v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)))
+        table_cell_txt: v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
     }
 }
 
@@ -141,6 +263,7 @@ pub struct ViewerState {
     pub stamp: Option<FileStamp>
     pub reload_count: u64
     pub doc_rev: u64
+    pub sidebar_rev: u64
     pub status_note: str
     pub show_sidebar: bool
     pub sidebar_tab: SidebarTab
@@ -152,6 +275,8 @@ pub struct ViewerState {
     pub active_heading_block: Option<u64>
     pub pending_scroll_block: Option<u64>
     pub scroll_to_top: bool
+    pub last_scroll_y: f32
+    pub suppress_spy_once: bool
     pub mermaid_assets: Vec<MermaidAsset>
     pub image_assets: Vec<MediaAsset>
     pub math_assets: Vec<MathAsset>
@@ -159,7 +284,7 @@ pub struct ViewerState {
 }
 
 fn rebuild_math_assets(doc: Document) -> Vec<MathAsset> {
-    let out = Vec.new<MathAsset>()
+    let out = Vec.with_capacity<MathAsset>(doc.math_count)
     for blk in doc.blocks {
         if blk is .Math { source } {
             out.push(layout_math_block(source, 20.0))
@@ -169,10 +294,10 @@ fn rebuild_math_assets(doc: Document) -> Vec<MathAsset> {
 }
 
 fn rebuild_mermaid_assets(doc: Document, dark: bool) -> Vec<MermaidAsset> {
-    let out = Vec.new<MermaidAsset>()
+    let out = Vec.with_capacity<MermaidAsset>(doc.mermaid_count)
     for blk in doc.blocks {
         if blk is .Mermaid { source, .. } {
-            out.push(layout_mermaid_block(source, dark, 760.0))
+            out.push(layout_mermaid_block(source, dark, 780.0))
         }
     }
     out
@@ -189,7 +314,7 @@ pub fn ViewerState.from_source(
     let doc = parse_document(source)
     let math_assets = rebuild_math_assets(doc)
     let mermaid_assets = rebuild_mermaid_assets(doc, opts.dark)
-    let image_assets = Vec.new<MediaAsset>()
+    let image_assets = Vec.with_capacity<MediaAsset>(doc.image_count)
     for _ in 0u64..doc.image_count {
         image_assets.push(.Pending)
     }
@@ -214,6 +339,7 @@ pub fn ViewerState.from_source(
         stamp
         reload_count: 1u64
         doc_rev: 1u64
+        sidebar_rev: 1u64
         status_note: ""
         show_sidebar
         sidebar_tab: tab
@@ -225,6 +351,8 @@ pub fn ViewerState.from_source(
         active_heading_block: first_heading
         pending_scroll_block: .None
         scroll_to_top: false
+        last_scroll_y: -1.0
+        suppress_spy_once: false
         mermaid_assets: move mermaid_assets
         image_assets: move image_assets
         math_assets: move math_assets
@@ -266,8 +394,14 @@ pub fn sync_gpu_media(mut s: ViewerState, mut sh: ui.Window) needs { ui.WindowHo
     s.doc_rev = s.doc_rev + 1u64
 }
 
+@inline
 fn doc_scroll_id() -> ui.Id {
     ui.key("root").child("workspace").child("doc_scroll")
+}
+
+@inline
+fn doc_blk_scope(scroll_id: ui.Id) -> ui.Id {
+    scroll_id.child("doc_col").child("blk")
 }
 
 /// Scroll the main document viewport to a heading block (or top) using live presented rects.
@@ -285,7 +419,7 @@ pub fn apply_pending_scroll(mut s: ViewerState, mut w: ui.Scene<GuiMsg>) -> bool
     }
     let .Some(bi) = s.pending_scroll_block else { return false }
     let .Some(sr) = w.rect_of(scroll_id) else { return false }
-    let target_id = scroll_id.child("doc_col").child("blk$bi")
+    let target_id = doc_blk_scope(scroll_id).index(bi)
     let .Some(tr) = w.rect_of(target_id) else {
         s.pending_scroll_block = .None
         return false
@@ -298,9 +432,56 @@ pub fn apply_pending_scroll(mut s: ViewerState, mut w: ui.Scene<GuiMsg>) -> bool
     let dy = (tr.y - sr.y) - 20.0
     if w.eph.scroll_by(scroll_id, dy, most, w.now_ns) {
         w.scroll_moved = true
+        s.last_scroll_y = w.scroll_of(scroll_id)
+        s.suppress_spy_once = true
         return true
     }
     false
+}
+
+/// Update `active_heading_block` as the user scrolls through the document viewport.
+/// Returns `true` only when the highlighted Outline section actually changes.
+@overflow(wrap)
+pub fn sync_active_heading_from_scroll(mut s: ViewerState, w: ui.Scene<GuiMsg>) -> bool {
+    let headings = s.doc.headings.view_of()
+    let nh = headings.len()
+    if nh == 0u64 { return false }
+    let scroll_id = doc_scroll_id()
+    let cur_y = w.eph.scroll_at(scroll_id, w.now_ns).x
+    if cur_y == s.last_scroll_y { return false }
+    s.last_scroll_y = cur_y
+    if s.suppress_spy_once {
+        s.suppress_spy_once = false
+        return false
+    }
+    let .Some(sr) = w.rect_of(scroll_id) else { return false }
+    let threshold_y = sr.y + 72.0
+    let chosen = headings[0u64].block_index
+    let blk_scope = doc_blk_scope(scroll_id)
+    for hi in 0u64..nh {
+        let bi = headings[hi].block_index
+        if w.rect_of(blk_scope.index(bi)) is .Some(tr) {
+            if tr.y <= threshold_y {
+                chosen = bi
+            } else {
+                break
+            }
+        }
+    }
+    if w.scroll_range(sr.x + 12.0, sr.y + 12.0) is .Some(rng) {
+        if rng.most > 0.0 && cur_y >= rng.most - 2.0 {
+            chosen = headings[nh - 1u64].block_index
+        }
+    }
+    let changed = match s.active_heading_block {
+        .Some(prev) => prev != chosen
+        .None => true
+    }
+    if changed {
+        s.active_heading_block = .Some(chosen)
+        s.sidebar_rev = s.sidebar_rev + 1u64
+    }
+    changed
 }
 
 fn reload_current_file(mut s: ViewerState, push_note: bool) needs { std.sys.Fs } {
@@ -324,6 +505,7 @@ fn reload_current_file(mut s: ViewerState, push_note: bool) needs { std.sys.Fs }
     s.mermaid_assets = rebuild_mermaid_assets(s.doc, s.dark)
     s.reload_count = s.reload_count + 1u64
     s.doc_rev = s.doc_rev + 1u64
+    s.sidebar_rev = s.sidebar_rev + 1u64
     s.images_dirty = s.doc.image_count > 0u64
     s.status_note = ""
     let _ = push_note
@@ -355,10 +537,13 @@ fn open_path_in_viewer(mut s: ViewerState, path: str, record_history: bool) need
     s.mermaid_assets = rebuild_mermaid_assets(s.doc, s.dark)
     s.reload_count = 1u64
     s.doc_rev = s.doc_rev + 1u64
+    s.sidebar_rev = s.sidebar_rev + 1u64
     s.status_note = ""
     s.images_dirty = s.doc.image_count > 0u64
     s.scroll_to_top = true
     s.pending_scroll_block = .None
+    s.last_scroll_y = -1.0
+    s.suppress_spy_once = false
     s.active_heading_block = if !s.doc.headings.is_empty() {
         Option<u64>.Some(s.doc.headings[0u64].block_index)
     } else {
@@ -372,6 +557,7 @@ pub fn handle_gui_msg(mut s: ViewerState, move msg: GuiMsg, mut cmds: ui.Cmds<Gu
             s.dark = !s.dark
             s.mermaid_assets = rebuild_mermaid_assets(s.doc, s.dark)
             s.doc_rev = s.doc_rev + 1u64
+            s.sidebar_rev = s.sidebar_rev + 1u64
             if s.doc.image_count > 0u64 {
                 s.images_dirty = true
             }
@@ -381,10 +567,12 @@ pub fn handle_gui_msg(mut s: ViewerState, move msg: GuiMsg, mut cmds: ui.Cmds<Gu
         }
         .SelectTab { tab } => {
             s.sidebar_tab = tab
+            s.sidebar_rev = s.sidebar_rev + 1u64
         }
         .FilterChanged { query } => {
             s.filter_query = move query
             s.filtered_files = filter_file_indices(s.files.view_of(), s.filter_query)
+            s.sidebar_rev = s.sidebar_rev + 1u64
         }
         .OpenFile { path } => {
             open_path_in_viewer(mut s, path, true)
@@ -392,6 +580,7 @@ pub fn handle_gui_msg(mut s: ViewerState, move msg: GuiMsg, mut cmds: ui.Cmds<Gu
         .ScrollToBlock { block_index } => {
             s.active_heading_block = .Some(block_index)
             s.pending_scroll_block = .Some(block_index)
+            s.sidebar_rev = s.sidebar_rev + 1u64
         }
         .NavigateBack => {
             if !s.history.is_empty() {
@@ -422,6 +611,7 @@ pub fn handle_gui_msg(mut s: ViewerState, move msg: GuiMsg, mut cmds: ui.Cmds<Gu
                     s.files = move found
                     s.filtered_files = filter_file_indices(s.files.view_of(), s.filter_query)
                 }
+                s.sidebar_rev = s.sidebar_rev + 1u64
             }
         }
         .Quit => {
@@ -430,20 +620,7 @@ pub fn handle_gui_msg(mut s: ViewerState, move msg: GuiMsg, mut cmds: ui.Cmds<Gu
     }
 }
 
-fn rgba_to_ui(c: color.Rgba) -> ui.Color {
-    ui.Color { r: c.r, g: c.g, b: c.b, a: c.a }
-}
-
-fn mermaid_corner_radius(w: f32, h: f32, radius: f32, corners: mermaid.CornerKind) -> f32 {
-    let min_dim = if w < h { w } else { h }
-    match corners {
-        .Sharp => 0.0
-        .Capsule | .Circle => min_dim * 0.5
-        .Rounded => if radius > min_dim * 0.5 { min_dim * 0.5 } else if radius < 0.0 { 0.0 } else { radius }
-    }
-}
-
-fn mermaid_align(a: mermaid.TextAlign) -> ui.TextAlign {
+fn mmd_ui_align(a: MmdAlign) -> ui.TextAlign {
     match a {
         .Left => ui.TextAlign.Left
         .Center => ui.TextAlign.Center
@@ -451,30 +628,30 @@ fn mermaid_align(a: mermaid.TextAlign) -> ui.TextAlign {
     }
 }
 
-fn mermaid_font(spec: mermaid.FontSpec, scale: f32, align: mermaid.TextAlign) -> ui.Font {
-    let raw_pt = if spec.size_pt > 1.0 { spec.size_pt * scale } else { 12.0 * scale }
-    let pt = if raw_pt < 5.0 { 5.0 } else { raw_pt }
-    let face = if spec.mono {
+fn mmd_ui_font(lbl: MmdLabel, scale: f32) -> ui.Font {
+    let raw_pt = if lbl.size_pt > 1.0 { lbl.size_pt * scale } else { 12.0 * scale }
+    let pt = if raw_pt < 7.0 { 7.0 } else { raw_pt }
+    let face = if lbl.mono {
         ui.FACE_MONO
-    } else if spec.weight >= 700u16 {
+    } else if lbl.weight >= 700u16 {
         ui.FACE_BOLD
-    } else if spec.weight >= 600u16 {
+    } else if lbl.weight >= 600u16 {
         ui.FACE_SEMIBOLD
-    } else if spec.weight >= 500u16 {
+    } else if lbl.weight >= 500u16 {
         ui.FACE_MEDIUM
     } else {
         ui.FACE_REGULAR
     }
-    ui.Font.aligned(pt, face, mermaid_align(align))
+    ui.Font.aligned(pt, face, mmd_ui_align(lbl.align))
 }
 
-fn emit_mermaid_stroke(mut ctx: ui.canvas.Ctx, st: mermaid.Stroke, scale: f32) {
+fn emit_mmd_stroke(mut ctx: ui.canvas.Ctx, st: MmdStroke, scale: f32) {
     if !std.f32.is_finite(st.width) || st.width <= 0.0 { return }
     let caps: u32 = (if st.round_cap { ui.CAP_ROUND } else { 0u32 })
         | (if st.dash_period > 0.05 { ui.CAP_DASH } else { 0u32 })
     let style = ui.canvas.StrokeStyle {
         width: st.width * scale
-        ink: rgba_to_ui(st.color)
+        ink: st.color
         dash_period: if st.dash_period > 0.05 { st.dash_period * scale } else { 0.0 }
         dash_duty: if st.dash_period > 0.05 { st.dash_duty } else { 1.0 }
         caps
@@ -510,26 +687,114 @@ fn emit_mermaid_stroke(mut ctx: ui.canvas.Ctx, st: mermaid.Stroke, scale: f32) {
     }
 }
 
-/// Draw a laid-out `mermaid.Scene` natively in `pkg/ui`:
-/// quads (`paint_rect`), triangulated arrowheads/shapes (`tris`), analytic strokes (`canvas_static`),
-/// and crisp CoreText labels (`paint_text`).
-fn draw_mermaid_scene(mut v: ui.View<GuiMsg>, key: str, scene: mermaid.Scene, pal: Palette) {
+fn emit_mmd_rect_layer(mut v: ui.View<GuiMsg>, key: str, fills: [MmdRectFill], layer: u8, scale: f32) {
+    let has_any = for i in 0u64..fills.len() {
+        if fills[i].layer == layer && fills[i].w > 0.0 && fills[i].h > 0.0 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_any { return }
+    v.col(key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+        for i in 0u64..fills.len() {
+            let f = fills[i]
+            if f.layer != layer || f.w <= 0.0 || f.h <= 0.0 { continue }
+            let sw = f.w * scale
+            let sh = f.h * scale
+            let min_dim = if sw < sh { sw } else { sh }
+            let r = std.f32.clamp(f.radius * scale, 0.0, min_dim * 0.5)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect { x: f.x * scale, y: f.y * scale, w: sw, h: sh }
+                fill: f.fill
+                radius: r
+                border_w: f.border_w * scale
+                border_color: f.border_color
+            })
+        }
+    }
+}
+
+fn emit_mmd_tri_layer(mut v: ui.View<GuiMsg>, key: str, tris: [MmdTri], layer: u8, scale: f32) {
+    let cnt: u64 = 0u64
+    for i in 0u64..tris.len() {
+        if tris[i].layer == layer { cnt = cnt + 1u64 }
+    }
+    if cnt == 0u64 { return }
+    let buf = Vec.with_capacity<ui.engine.TriInst>(cnt)
+    for i in 0u64..tris.len() {
+        let t = tris[i]
+        if t.layer != layer { continue }
+        buf.push(ui.engine.tri_solid(
+            t.a.x * scale, t.a.y * scale,
+            t.b.x * scale, t.b.y * scale,
+            t.c.x * scale, t.c.y * scale,
+            t.color, 1.0, ui.engine.NO_CLIP, t.sharp_bits,
+        ))
+    }
+    v.col(key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+        v.tris(buf.view_of())
+    }
+}
+
+fn emit_mmd_stroke_layer(
+    mut v: ui.View<GuiMsg>,
+    prefix: str,
+    strokes: [MmdStroke],
+    layer: u8,
+    disp_w: f32,
+    disp_h: f32,
+    scale: f32,
+) {
+    let cnt: u64 = 0u64
+    for i in 0u64..strokes.len() {
+        if strokes[i].layer == layer { cnt = cnt + 1u64 }
+    }
+    if cnt == 0u64 { return }
+    let chunk_cap: u64 = ui.canvas.CTX_STROKES
+    if cnt <= chunk_cap {
+        // Common path: single static canvas, zero scratch Vec or key string allocation.
+        v.canvas_static(prefix, ui.Size { w: disp_w, h: disp_h }) { mut ctx =>
+            for i in 0u64..strokes.len() {
+                if strokes[i].layer == layer {
+                    emit_mmd_stroke(mut ctx, strokes[i], scale)
+                }
+            }
+        }
+        return
+    }
+    let idxs = Vec.with_capacity<u64>(cnt)
+    for i in 0u64..strokes.len() {
+        if strokes[i].layer == layer { idxs.push(i) }
+    }
+    let offset: u64 = 0u64
+    let ci: u64 = 0u64
+    while offset < idxs.len() {
+        let end = if offset + chunk_cap < idxs.len() { offset + chunk_cap } else { idxs.len() }
+        let lo = offset
+        let hi = end
+        v.canvas_static("${prefix}_$ci", ui.Size { w: disp_w, h: disp_h }) { mut ctx =>
+            for k in lo..hi {
+                emit_mmd_stroke(mut ctx, strokes[idxs[k]], scale)
+            }
+        }
+        offset = end
+        ci = ci + 1u64
+    }
+}
+
+/// Draw a laid-out `MmdScene` natively in `pkg/ui` with strict Z-ordered child layers so
+/// fills, triangulated shapes, and strokes NEVER paint over text labels.
+fn draw_mermaid_scene(mut v: ui.View<GuiMsg>, bi: u64, scene: MmdScene, styles: DocStyles) {
     let raw_w = if scene.width > 1.0 { scene.width } else { 200.0 }
     let raw_h = if scene.height > 1.0 { scene.height } else { 120.0 }
-    let max_pt: f32 = 760.0
+    let max_pt: f32 = 780.0
     let scale = if raw_w > max_pt { max_pt / raw_w } else { 1.0 }
     let disp_w = raw_w * scale
     let disp_h = raw_h * scale
 
-    let card_st = v.style(
-        ui.Style.plain()
-            .with_bg(pal.surface)
-            .with_border(1.0, pal.border)
-            .with_radius(10.0)
-    )
-
-    v.col(key, ui.Box {
-        style: card_st
+    v.col_at("blk", bi, ui.Box {
+        style: styles.mermaid_card
         w: ui.Sizing.Fill
         h: ui.Sizing.Hug
         align: ui.Align.Center
@@ -539,107 +804,101 @@ fn draw_mermaid_scene(mut v: ui.View<GuiMsg>, key: str, scene: mermaid.Scene, pa
             w: ui.Sizing.Fixed { pt: disp_w }
             h: ui.Sizing.Fixed { pt: disp_h }
         }) { mut v =>
-            // 1. Filled rectangles (subgraphs, node backgrounds, label backdrops) by layer 0..3
-            for layer_i in 0u64..4u64 {
-                let wanted = layer_i.to_u8()
-                for fi in 0u64..scene.fills.len() {
-                    if scene.fills[fi] is .Rect { x, y, w, h, radius, corners, color, layer } {
-                        if layer == wanted && w > 0.0 && h > 0.0 {
-                            let sw = w * scale
-                            let sh = h * scale
-                            let r = mermaid_corner_radius(sw, sh, radius * scale, corners)
-                            let _ = v.paint_rect(ui.PaintRect {
-                                at: ui.Rect { x: x * scale, y: y * scale, w: sw, h: sh }
-                                fill: rgba_to_ui(color)
-                                radius: r
-                            })
-                        }
-                    }
-                }
-            }
+            // Layer 0: Subgraphs & sequence frame backgrounds + dashed borders
+            emit_mmd_rect_layer(mut v, "l0_sub", scene.fills.view_of(), 0u8, scale)
+            emit_mmd_stroke_layer(mut v, "l0_st", scene.strokes.view_of(), 0u8, disp_w, disp_h, scale)
 
-            // 2. Crisp CoreText labels (rendered in glyphs pass, on top of quads, tris, and strokes)
-            for li in 0u64..scene.labels.len() {
-                let lbl = scene.labels[li]
-                if lbl.text.is_empty() { continue }
-                let font = mermaid_font(lbl.font, scale, lbl.align)
-                let pt = font.effective_pt()
-                let lh = lbl.h * scale
-                let pad_top = if lh > pt { (lh - pt) * 0.14 } else { 0.0 }
-                let lw = lbl.w * scale
-                let extra_w: f32 = 8.0
-                let lx = match lbl.align {
-                    .Left => lbl.x * scale
-                    .Center => lbl.x * scale - extra_w * 0.5
-                    .Right => lbl.x * scale - extra_w
-                }
-                let _ = v.paint_text(lbl.text, ui.PaintText {
-                    at: ui.Rect { x: lx, y: lbl.y * scale + pad_top, w: lw + extra_w, h: lh + 4.0 }
-                    color: rgba_to_ui(lbl.color)
-                    font
-                })
-            }
+            // Layer 1: Edge paths + solid arrowheads
+            emit_mmd_stroke_layer(mut v, "l1_edge", scene.strokes.view_of(), 1u8, disp_w, disp_h, scale)
+            emit_mmd_tri_layer(mut v, "l1_arr", scene.tris.view_of(), 1u8, scale)
 
-            // 3. Triangulated fills (arrowheads, diamonds, hexagons, etc.) by layer 0..3
-            let tri_buf = Vec.new<ui.engine.TriInst>()
-            let total_tris = scene.tris.len()
-            for layer_i in 0u64..4u64 {
-                let wanted = layer_i.to_u8()
-                for fi in 0u64..scene.fills.len() {
-                    if scene.fills[fi] is .Tris { from, len, color, layer } {
-                        if layer == wanted {
-                            let start_u = from.to_u64()
-                            let len_u = len.to_u64()
-                            let ink = rgba_to_ui(color)
-                            if start_u <= total_tris && len_u <= total_tris - start_u {
-                                for ti in 0u64..len_u {
-                                    let t = scene.tris[start_u + ti]
-                                    tri_buf.push(ui.engine.tri_solid(
-                                        t.a.x * scale, t.a.y * scale,
-                                        t.b.x * scale, t.b.y * scale,
-                                        t.c.x * scale, t.c.y * scale,
-                                        ink, 1.0, ui.engine.NO_CLIP, t.sharp_bits,
-                                    ))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !tri_buf.is_empty() {
-                v.tris(tri_buf.view_of())
-            }
+            // Layer 2: Node fills (rects + polygons/ovals) + node outline strokes
+            emit_mmd_rect_layer(mut v, "l2_nf", scene.fills.view_of(), 2u8, scale)
+            emit_mmd_tri_layer(mut v, "l2_nt", scene.tris.view_of(), 2u8, scale)
+            emit_mmd_stroke_layer(mut v, "l2_ns", scene.strokes.view_of(), 2u8, disp_w, disp_h, scale)
 
-            // 4. Vector strokes (node outlines, edges, dashed lines, arcs) chunked <= CTX_STROKES
-            let ordered = Vec.new<u64>()
-            for layer_i in 0u64..4u64 {
-                let wanted = layer_i.to_u8()
-                for si in 0u64..scene.strokes.len() {
-                    if scene.strokes[si].layer == wanted {
-                        ordered.push(si)
+            // Layer 3: Edge-label pill backgrounds (drawn strictly over edge strokes)
+            emit_mmd_rect_layer(mut v, "l3_pill", scene.fills.view_of(), 3u8, scale)
+
+            // Layer 4: ALL CoreText labels (drawn strictly last on top of every vector primitive)
+            v.col("l4_lbl", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                for li in 0u64..scene.labels.len() {
+                    let lbl = scene.labels[li]
+                    if lbl.text.is_empty() { continue }
+                    let font = mmd_ui_font(lbl, scale)
+                    let lh = lbl.h * scale
+                    let lw = lbl.w * scale
+                    let slack: f32 = 28.0
+                    let lx = match lbl.align {
+                        .Left => lbl.x * scale
+                        .Center => lbl.x * scale - slack * 0.5
+                        .Right => lbl.x * scale - slack
                     }
+                    let _ = v.paint_text(lbl.text, ui.PaintText {
+                        at: ui.Rect { x: lx, y: lbl.y * scale - 1.0, w: lw + slack, h: lh + 2.0 }
+                        color: lbl.color
+                        font
+                    })
                 }
-            }
-            let chunk_cap: u64 = ui.canvas.CTX_STROKES
-            let offset: u64 = 0u64
-            let chunk_idx: u64 = 0u64
-            while offset < ordered.len() {
-                let end = if offset + chunk_cap < ordered.len() { offset + chunk_cap } else { ordered.len() }
-                let lo = offset
-                let hi = end
-                v.canvas_static("st$chunk_idx", ui.Size { w: disp_w, h: disp_h }) { mut ctx =>
-                    for k in lo..hi {
-                        emit_mermaid_stroke(mut ctx, scene.strokes[ordered[k]], scale)
-                    }
-                }
-                offset = end
-                chunk_idx = chunk_idx + 1u64
             }
         }
     }
 }
 
-fn draw_math_box(mut v: ui.View<GuiMsg>, key: str, mb: math.tex.MathBox, pal: Palette) {
+priv struct MmdFallbackCard {
+    title: str
+    message: str
+    preview: str
+    is_error: bool
+}
+
+priv fn draw_mermaid_fallback(
+    mut v: ui.View<GuiMsg>,
+    bi: u64,
+    fb: MmdFallbackCard,
+    pal: Palette,
+) {
+    let box_st = v.style(
+        ui.Style.plain()
+            .with_bg(if fb.is_error { pal.danger_bg } else { pal.surface })
+            .with_border(1.0, if fb.is_error { pal.danger } else { pal.border })
+            .with_radius(10.0)
+            .with_pad_xy(16.0, 12.0)
+    )
+    let title_st = v.style(
+        ui.Style.plain()
+            .with_color(if fb.is_error { pal.danger } else { pal.text })
+            .with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD))
+    )
+    let msg_st = v.style(
+        ui.Style.plain()
+            .with_color(if fb.is_error { pal.danger } else { pal.muted })
+            .with_font(ui.Font.sized(12.0, ui.FACE_REGULAR))
+    )
+    let code_box_st = v.style(
+        ui.Style.plain()
+            .with_bg(pal.code_bg)
+            .with_border(1.0, pal.border)
+            .with_radius(6.0)
+            .with_pad_xy(12.0, 8.0)
+    )
+    let code_txt_st = v.style(
+        ui.Style.plain()
+            .with_color(pal.muted)
+            .with_font(ui.Font.sized(12.0, ui.FACE_MONO))
+    )
+    v.col_at("blk", bi, ui.Box { style: box_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
+        v.text("t", fb.title, title_st)
+        v.text("m", fb.message, msg_st)
+        if !fb.preview.is_empty() {
+            v.col("pre", ui.Box { style: code_box_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
+                v.text("src", fb.preview, code_txt_st)
+            }
+        }
+    }
+}
+
+fn draw_math_box(mut v: ui.View<GuiMsg>, bi: u64, mb: math.tex.MathBox, pal: Palette, styles: DocStyles) {
     let pad_x: f32 = 24.0
     let pad_y: f32 = 16.0
     let box_w = if mb.width < 40.0 { 40.0 + pad_x * 2.0 } else { mb.width + pad_x * 2.0 }
@@ -647,20 +906,14 @@ fn draw_math_box(mut v: ui.View<GuiMsg>, key: str, mb: math.tex.MathBox, pal: Pa
     let min_h = if box_h < 48.0 { 48.0 } else { box_h }
     let baseline_y = pad_y + mb.height
 
-    let card_st = v.style(
-        ui.Style.plain()
-            .with_bg(pal.surface)
-            .with_border(1.0, pal.border)
-            .with_radius(10.0)
-    )
     let box_desc = ui.Box {
-        style: card_st
+        style: styles.math_card
         w: ui.Sizing.Fill
         h: ui.Sizing.Hug
         align: ui.Align.Center
         pad: ui.Insets.xy(12.0, 10.0)
     }
-    v.col(key, box_desc) { mut v =>
+    v.col_at("blk", bi, box_desc) { mut v =>
         let inner_box = ui.Box {
             w: ui.Sizing.Fixed { pt: box_w }
             h: ui.Sizing.Fixed { pt: min_h }
@@ -704,54 +957,37 @@ fn draw_math_box(mut v: ui.View<GuiMsg>, key: str, mb: math.tex.MathBox, pal: Pa
     }
 }
 
-fn draw_code_block(mut v: ui.View<GuiMsg>, key: str, lang: str, lines: [CodeLine], pal: Palette) {
-    let card_st = v.style(
-        ui.Style {
-            clip_children: true
-            ..ui.Style.plain()
-                .with_bg(pal.code_bg)
-                .with_border(1.0, pal.border)
-                .with_radius(10.0)
-        }
-    )
-    let hdr_st = v.style(
-        ui.Style.plain()
-            .with_bg(pal.code_header)
-            .with_pad_xy(14.0, 6.0)
-    )
+fn draw_code_block(mut v: ui.View<GuiMsg>, bi: u64, lang: str, raw: str, lines: [CodeLine], styles: DocStyles) {
     let lang_label = if lang.is_empty() { "text" } else { lang }
-    let hdr_txt_st = v.style(
-        ui.Style.plain()
-            .with_color(pal.muted)
-            .with_font(ui.Font.sized(11.0, ui.FACE_SEMIBOLD))
-    )
     let body_box = ui.Box {
         w: ui.Sizing.Fill
         h: ui.Sizing.Hug
         gap: 2.0
         pad: ui.Insets.xy(14.0, 12.0)
     }
+    let line_row_box = ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 0.0 }
 
-    v.col(key, ui.Box { style: card_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
-        v.row("hdr", ui.Box { style: hdr_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
-            v.text("lang", lang_label, hdr_txt_st)
-            v.text("cnt", "${lines.len()} lines", hdr_txt_st)
+    v.col_at("blk", bi, ui.Box { style: styles.code_card, w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
+        v.row("hdr", ui.Box { style: styles.code_hdr, w: ui.Sizing.Fill, h: ui.Sizing.Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("lang", lang_label, styles.code_hdr_txt)
+            v.text("cnt", "${lines.len()} lines", styles.code_hdr_txt)
         }
         v.col("body", body_box) { mut v =>
             for li in 0u64..lines.len() {
                 let spans = lines[li].spans.view_of()
-                v.row_ix(li, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 0.0 }) { mut v =>
-                    if spans.is_empty() {
-                        v.text("sp", " ", v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(13.0, ui.FACE_MONO))))
-                    } else {
-                        for si in 0u64..spans.len() {
+                let nsp = spans.len()
+                if nsp == 0u64 {
+                    v.label_styled(" ", styles.syn[0u64])
+                } else if nsp == 1u64 {
+                    let sp = spans[0u64]
+                    let txt: view str = raw[sp.start..sp.end]
+                    v.label_styled(txt, styles.syn[tone_style_index(sp.tone)])
+                } else {
+                    v.row_ix(li, line_row_box) { mut v =>
+                        for si in 0u64..nsp {
                             let sp = spans[si]
-                            let st = v.style(
-                                ui.Style.plain()
-                                    .with_color(tone_color(pal, sp.tone))
-                                    .with_font(ui.Font.sized(13.0, ui.FACE_MONO))
-                            )
-                            v.text_box("t$si", sp.text, ui.Sizing.Hug, ui.Sizing.Hug, st)
+                            let txt: view str = raw[sp.start..sp.end]
+                            v.label_styled(txt, styles.syn[tone_style_index(sp.tone)])
                         }
                     }
                 }
@@ -760,31 +996,7 @@ fn draw_code_block(mut v: ui.View<GuiMsg>, key: str, lang: str, lines: [CodeLine
     }
 }
 
-fn draw_media_card(mut v: ui.View<GuiMsg>, key: str, asset: MediaAsset, caption: str, pal: Palette) {
-    let card_st = v.style(
-        ui.Style.plain()
-            .with_bg(pal.surface)
-            .with_border(1.0, pal.border)
-            .with_radius(10.0)
-    )
-    let cap_st = v.style(
-        ui.Style.plain()
-            .with_color(pal.muted)
-            .with_font(ui.Font.sized(11.5, ui.FACE_REGULAR))
-    )
-    let err_st = v.style(
-        ui.Style.plain()
-            .with_bg(pal.danger_bg)
-            .with_border(1.0, pal.danger)
-            .with_radius(8.0)
-            .with_pad_xy(14.0, 10.0)
-    )
-    let err_txt_st = v.style(
-        ui.Style.plain()
-            .with_color(pal.danger)
-            .with_font(ui.Font.sized(12.5, ui.FACE_MONO))
-    )
-
+fn draw_media_card(mut v: ui.View<GuiMsg>, bi: u64, asset: MediaAsset, caption: str, styles: DocStyles) {
     match asset {
         .Ready { width, height, image_id } => {
             let raw_w = width.to_f64().to_f32()
@@ -798,8 +1010,8 @@ fn draw_media_card(mut v: ui.View<GuiMsg>, key: str, asset: MediaAsset, caption:
             } else {
                 raw_h
             }
-            v.col(key, ui.Box {
-                style: card_st
+            v.col_at("blk", bi, ui.Box {
+                style: styles.media_card
                 w: ui.Sizing.Fill
                 h: ui.Sizing.Hug
                 align: ui.Align.Center
@@ -808,83 +1020,64 @@ fn draw_media_card(mut v: ui.View<GuiMsg>, key: str, asset: MediaAsset, caption:
             }) { mut v =>
                 v.image("img", ui.Size { w: disp_w, h: disp_h }, image_id)
                 if !caption.is_empty() {
-                    v.text("cap", caption, cap_st)
+                    v.text("cap", caption, styles.media_cap)
                 }
             }
         }
         .Failed { message } => {
-            v.col(key, ui.Box { style: err_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
-                v.text("err", message, err_txt_st)
+            v.col_at("blk", bi, ui.Box { style: styles.err, w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
+                v.text("err", message, styles.err_txt)
             }
         }
         .Pending => {
-            v.col(key, ui.Box { style: card_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, pad: ui.Insets.all(14.0) }) { mut v =>
-                v.text("wait", "Loading image…", cap_st)
+            v.col_at("blk", bi, ui.Box { style: styles.media_card, w: ui.Sizing.Fill, h: ui.Sizing.Hug, pad: ui.Insets.all(14.0) }) { mut v =>
+                v.text("wait", "Loading image…", styles.media_cap)
             }
         }
     }
 }
 
-fn draw_link_pills(mut v: ui.View<GuiMsg>, key: str, current_path: str, links: [str], pal: Palette) {
-    let resolved = Vec.new<(str, str)>()
+fn draw_link_pills(mut v: ui.View<GuiMsg>, key: str, current_path: str, links: [str], styles: DocStyles) {
+    if links.is_empty() { return }
+    let resolved = Vec.with_capacity<(str, str)>(links.len())
     for href in links {
         if resolve_markdown_link(current_path, href) is .Some(target) {
             resolved.push((href.clone(), move target))
         }
     }
     if resolved.is_empty() { return }
-    let pill_st = v.style(
-        ui.Style.plain()
-            .with_bg(pal.accent_soft)
-            .with_color(pal.accent)
-            .with_border(1.0, pal.border)
-            .with_radius(6.0)
-            .with_pad_xy(8.0, 3.0)
-            .with_font(ui.Font.sized(11.5, ui.FACE_MEDIUM))
-    )
     v.row(key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
         for i in 0u64..resolved.len() {
             let label = resolved[i].0
             let dest = resolved[i].1.clone()
-            v.button_styled("lnk$i", "↗ $label", pill_st, GuiMsg.OpenFile { path: move dest })
+            v.action_styled("↗ $label", styles.link_pill, GuiMsg.OpenFile { path: move dest })
         }
     }
 }
 
-fn draw_table(mut v: ui.View<GuiMsg>, key: str, headers: [TableCell], rows: [TableRow], pal: Palette) {
-    if headers.is_empty() { return }
-    let tracks = Vec.new<ui.GridTrack>()
-    for _ in 0u64..headers.len() {
+fn draw_table(mut v: ui.View<GuiMsg>, bi: u64, headers: [TableCell], rows: [TableRow], styles: DocStyles) {
+    let n_cols = headers.len()
+    if n_cols == 0u64 { return }
+    let tracks = Vec.with_capacity<ui.GridTrack>(n_cols)
+    for _ in 0u64..n_cols {
         tracks.push(ui.GridTrack.Fr { n: 1.0 })
     }
-    let wrap_st = v.style(
-        ui.Style {
-            clip_children: true
-            ..ui.Style.plain()
-                .with_border(1.0, pal.border)
-                .with_radius(8.0)
-        }
-    )
-    let hdr_bg = v.style(ui.Style.plain().with_bg(pal.surface_alt).with_pad_xy(10.0, 8.0))
-    let row_even = v.style(ui.Style.plain().with_bg(pal.bg).with_pad_xy(10.0, 7.0))
-    let row_odd = v.style(ui.Style.plain().with_bg(pal.surface).with_pad_xy(10.0, 7.0))
-    let hdr_txt = v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)))
-    let cell_txt = v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(13.0, ui.FACE_REGULAR)))
 
-    v.col(key, ui.Box { style: wrap_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
+    v.col_at("blk", bi, ui.Box { style: styles.table_wrap, w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
         v.grid("grid", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 0.0 }, tracks.view_of()) { mut v =>
-            for ci in 0u64..headers.len() {
-                v.col("h$ci", ui.Box { style: hdr_bg, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-                    v.text("t", headers[ci].text, hdr_txt)
+            for ci in 0u64..n_cols {
+                v.col_at("h", ci, ui.Box { style: styles.table_hdr_bg, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                    v.label_styled(headers[ci].text, styles.table_hdr_txt)
                 }
             }
             for ri in 0u64..rows.len() {
-                let row_st = if (ri % 2u64) == 0u64 { row_even } else { row_odd }
+                let row_st = if (ri & 1u64) == 0u64 { styles.table_row_even } else { styles.table_row_odd }
                 let cells = rows[ri].cells.view_of()
-                for ci in 0u64..headers.len() {
+                let row_base = ri * n_cols
+                for ci in 0u64..n_cols {
                     let txt = if ci < cells.len() { cells[ci].text } else { "" }
-                    v.col("r${ri}_c$ci", ui.Box { style: row_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-                        v.text("t", txt, cell_txt)
+                    v.col_ix(row_base + ci, ui.Box { style: row_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                        v.label_styled(txt, styles.table_cell_txt)
                     }
                 }
             }
@@ -1022,53 +1215,69 @@ fn draw_sidebar(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
             v.field("filter", "Fuzzy filter files…", s.filter_query, ui.FieldSpec { style: field_st, h: ui.Sizing.Fixed { pt: 32.0 } }) { move q =>
                 GuiMsg.FilterChanged { query: move q }
             }
-            v.scroll("file_list", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: 3.0 }) { mut v =>
-                if s.filtered_files.is_empty() {
-                    v.text("empty", if s.files_pending { "Scanning…" } else { "No Markdown files" }, muted_st)
-                } else {
-                    for fi in 0u64..s.filtered_files.len() {
-                        let idx = s.filtered_files[fi]
-                        if idx < s.files.len() {
-                            let f = s.files[idx]
-                            let st = if f.path == s.current_path { item_active } else { item_st }
-                            let target = f.path.clone()
-                            v.button_box("f$fi", f.rel, ui.Sizing.Fill, ui.Sizing.Hug, st, .OpenFile { path: move target })
+            v.scroll("file_list", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                v.col_rev("file_col", s.sidebar_rev, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 3.0 }) { mut v =>
+                    if s.filtered_files.is_empty() {
+                        v.text("empty", if s.files_pending { "Scanning…" } else { "No Markdown files" }, muted_st)
+                    } else {
+                        for fi in 0u64..s.filtered_files.len() {
+                            let idx = s.filtered_files[fi]
+                            if idx < s.files.len() {
+                                let f = s.files[idx]
+                                let st = if f.path == s.current_path { item_active } else { item_st }
+                                let target = f.path.clone()
+                                v.button_box("f$fi", f.rel, ui.Sizing.Fill, ui.Sizing.Hug, st, .OpenFile { path: move target })
+                            }
                         }
                     }
                 }
             }
         } else {
-            v.scroll("outline_list", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: 3.0 }) { mut v =>
-                if s.doc.headings.is_empty() {
-                    v.text("empty", "No headings", muted_st)
-                } else {
-                    for hi in 0u64..s.doc.headings.len() {
-                        let h = s.doc.headings[hi]
-                        let is_active = match s.active_heading_block {
-                            .Some(ab) => ab == h.block_index
-                            .None => false
+            v.scroll("outline_list", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                v.col_rev("outline_col", s.sidebar_rev, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 3.0 }) { mut v =>
+                    if s.doc.headings.is_empty() {
+                        v.text("empty", "No headings", muted_st)
+                    } else {
+                        // Pre-intern per-level idle/active heading styles once per sidebar rebuild.
+                        let zst = ui.StyleId.none()
+                        let idle_lvl: [ui.StyleId; 6] = [zst, zst, zst, zst, zst, zst]
+                        let act_lvl: [ui.StyleId; 6] = [zst, zst, zst, zst, zst, zst]
+                        for hi in 0u64..s.doc.headings.len() {
+                            let h = s.doc.headings[hi]
+                            let is_active = match s.active_heading_block {
+                                .Some(ab) => ab == h.block_index
+                                .None => false
+                            }
+                            let lv_ix = if h.level <= 1u64 { 0u64 } else if h.level >= 6u64 { 5u64 } else { h.level - 1u64 }
+                            let cached = if is_active { act_lvl[lv_ix] } else { idle_lvl[lv_ix] }
+                            let h_btn_st = if !cached.is_none() {
+                                cached
+                            } else {
+                                let indent = (lv_ix.to_f64() * 12.0).to_f32()
+                                let made = v.style(
+                                    ui.Style.plain()
+                                        .with_bg(if is_active { pal.accent_soft } else { ui.Color.clear() })
+                                        .with_hover_bg(pal.surface_alt)
+                                        .with_color(if is_active { pal.accent } else if h.level <= 2u64 { pal.text } else { pal.muted })
+                                        .with_radius(6.0)
+                                        .with_pad(ui.Insets { left: 8.0 + indent, top: 5.0, right: 8.0, bottom: 5.0 })
+                                        .with_font(ui.Font.sized(
+                                            if h.level == 1u64 { 13.0 } else { 12.0 },
+                                            if is_active || h.level <= 2u64 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR },
+                                        ))
+                                )
+                                if is_active { act_lvl[lv_ix] = made } else { idle_lvl[lv_ix] = made }
+                                made
+                            }
+                            v.button_box(
+                                "h$hi",
+                                h.title,
+                                ui.Sizing.Fill,
+                                ui.Sizing.Hug,
+                                h_btn_st,
+                                .ScrollToBlock { block_index: h.block_index },
+                            )
                         }
-                        let indent = if h.level > 1u64 { ((h.level - 1u64).to_f64() * 12.0).to_f32() } else { 0.0 }
-                        let h_btn_st = v.style(
-                            ui.Style.plain()
-                                .with_bg(if is_active { pal.accent_soft } else { ui.Color.clear() })
-                                .with_hover_bg(pal.surface_alt)
-                                .with_color(if is_active { pal.accent } else if h.level <= 2u64 { pal.text } else { pal.muted })
-                                .with_radius(6.0)
-                                .with_pad(ui.Insets { left: 8.0 + indent, top: 5.0, right: 8.0, bottom: 5.0 })
-                                .with_font(ui.Font.sized(
-                                    if h.level == 1u64 { 13.0 } else { 12.0 },
-                                    if is_active || h.level <= 2u64 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR },
-                                ))
-                        )
-                        v.button_box(
-                            "h$hi",
-                            h.title,
-                            ui.Sizing.Fill,
-                            ui.Sizing.Hug,
-                            h_btn_st,
-                            .ScrollToBlock { block_index: h.block_index },
-                        )
                     }
                 }
             }
@@ -1077,30 +1286,6 @@ fn draw_sidebar(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
 }
 
 fn draw_document_pane(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
-    let body_st = v.style(ui.Style.plain().with_color(pal.text).with_font(ui.Font.sized(15.0, ui.FACE_REGULAR)))
-    let quote_txt_st = v.style(ui.Style.plain().with_color(pal.muted).with_font(ui.Font.sized(14.5, ui.FACE_REGULAR)))
-    let rule_st = v.style(ui.Style.plain().with_bg(pal.border))
-    let quote_box_st = v.style(
-        ui.Style.plain()
-            .with_bg(pal.surface)
-            .with_border(1.0, pal.border)
-            .with_radius(6.0)
-            .with_pad_xy(14.0, 10.0)
-    )
-    let quote_rail_st = v.style(ui.Style.plain().with_bg(pal.quote_bar).with_radius(2.0))
-    let check_done_st = v.style(ui.Style.plain().with_color(pal.success).with_font(ui.Font.sized(14.0, ui.FACE_BOLD)))
-    let bullet_st = v.style(ui.Style.plain().with_color(pal.accent).with_font(ui.Font.sized(14.0, ui.FACE_SEMIBOLD)))
-    let err_st = v.style(
-        ui.Style.plain()
-            .with_bg(pal.danger_bg)
-            .with_border(1.0, pal.danger)
-            .with_radius(8.0)
-            .with_pad_xy(14.0, 10.0)
-    )
-    let err_txt_st = v.style(ui.Style.plain().with_color(pal.danger).with_font(ui.Font.sized(12.5, ui.FACE_MONO)))
-
-    let math_seen: u64 = 0u64
-
     v.scroll("doc_scroll", ui.Box {
         w: ui.Sizing.Fill
         h: ui.Sizing.Fill
@@ -1113,26 +1298,15 @@ fn draw_document_pane(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
             max_w: 840.0
             gap: 14.0
         }) { mut v =>
+            let styles = intern_doc_styles(mut v, pal)
+            let math_seen: u64 = 0u64
+
             for bi in 0u64..s.doc.blocks.len() {
                 match s.doc.blocks[bi] {
                     .Heading { level, text, .. } => {
-                        let pt: f32 = if level == 1u64 {
-                            28.0
-                        } else if level == 2u64 {
-                            22.0
-                        } else if level == 3u64 {
-                            18.0
-                        } else if level == 4u64 {
-                            16.0
-                        } else {
-                            14.5
-                        }
-                        let h_st = v.style(
-                            ui.Style.plain()
-                                .with_color(pal.text)
-                                .with_font(ui.Font.sized(pt, ui.FACE_BOLD))
-                        )
-                        v.col("blk$bi", ui.Box {
+                        let h_idx = if level <= 1u64 { 0u64 } else if level >= 5u64 { 4u64 } else { level - 1u64 }
+                        let h_st = styles.headings[h_idx]
+                        v.col_at("blk", bi, ui.Box {
                             w: ui.Sizing.Fill
                             h: ui.Sizing.Hug
                             gap: 8.0
@@ -1140,23 +1314,23 @@ fn draw_document_pane(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
                         }) { mut v =>
                             v.text("h", text, h_st)
                             if level <= 2u64 {
-                                v.rect("div", ui.Box { style: rule_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 } })
+                                v.rect("div", ui.Box { style: styles.rule, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 } })
                             }
                         }
                     }
                     .Paragraph { text, links, quote_depth, .. } => {
                         if quote_depth > 0u64 {
-                            v.row("blk$bi", ui.Box { style: quote_box_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 12.0 }) { mut v =>
-                                v.rect("rail", ui.Box { style: quote_rail_st, w: ui.Sizing.Fixed { pt: 4.0 }, h: ui.Sizing.Fill })
+                            v.row_at("blk", bi, ui.Box { style: styles.quote_box, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 12.0 }) { mut v =>
+                                v.rect("rail", ui.Box { style: styles.quote_rail, w: ui.Sizing.Fixed { pt: 4.0 }, h: ui.Sizing.Fill })
                                 v.col("qbody", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
-                                    v.text("p", text, quote_txt_st)
-                                    draw_link_pills(mut v, "links", s.current_path, links.view_of(), pal)
+                                    v.text("p", text, styles.quote_txt)
+                                    draw_link_pills(mut v, "links", s.current_path, links.view_of(), styles)
                                 }
                             }
                         } else {
-                            v.col("blk$bi", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
-                                v.text("p", text, body_st)
-                                draw_link_pills(mut v, "links", s.current_path, links.view_of(), pal)
+                            v.col_at("blk", bi, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
+                                v.text("p", text, styles.body)
+                                draw_link_pills(mut v, "links", s.current_path, links.view_of(), styles)
                             }
                         }
                     }
@@ -1167,8 +1341,8 @@ fn draw_document_pane(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
                             .Unchecked => "☐"
                             .None => if ordered { "${ordinal}." } else { "•" }
                         }
-                        let m_st = if task == md.TaskState.Checked { check_done_st } else { bullet_st }
-                        v.row("blk$bi", ui.Box {
+                        let m_st = if task == md.TaskState.Checked { styles.check_done } else { styles.bullet }
+                        v.row_at("blk", bi, ui.Box {
                             w: ui.Sizing.Fill
                             h: ui.Sizing.Hug
                             gap: 10.0
@@ -1176,22 +1350,20 @@ fn draw_document_pane(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
                         }) { mut v =>
                             v.text_box("m", marker, ui.Sizing.Fixed { pt: 22.0 }, ui.Sizing.Hug, m_st)
                             v.col("body", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
-                                v.text("t", text, body_st)
-                                draw_link_pills(mut v, "links", s.current_path, links.view_of(), pal)
+                                v.text("t", text, styles.body)
+                                draw_link_pills(mut v, "links", s.current_path, links.view_of(), styles)
                             }
                         }
                     }
-                    .Code { lang, lines, .. } => {
-                        draw_code_block(mut v, "blk$bi", lang, lines.view_of(), pal)
+                    .Code { lang, raw, lines } => {
+                        draw_code_block(mut v, bi, lang, raw, lines.view_of(), styles)
                     }
                     .Mermaid { index, .. } => {
                         if index < s.mermaid_assets.len() {
                             match s.mermaid_assets[index] {
-                                .Ready { scene } => draw_mermaid_scene(mut v, "blk$bi", scene, pal)
-                                .Failed { message } => {
-                                    v.col("blk$bi", ui.Box { style: err_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
-                                        v.text("e", message, err_txt_st)
-                                    }
+                                .Ready { scene } => draw_mermaid_scene(mut v, bi, scene, styles)
+                                .Failed { title, message, preview, is_error } => {
+                                    draw_mermaid_fallback(mut v, bi, MmdFallbackCard { title: title.clone(), message: message.clone(), preview: preview.clone(), is_error }, pal)
                                 }
                             }
                         }
@@ -1201,10 +1373,10 @@ fn draw_document_pane(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
                         math_seen = math_seen + 1u64
                         if mi < s.math_assets.len() {
                             match s.math_assets[mi] {
-                                .Ready { boxed } => draw_math_box(mut v, "blk$bi", boxed, pal)
+                                .Ready { boxed } => draw_math_box(mut v, bi, boxed, pal, styles)
                                 .Failed { message } => {
-                                    v.col("blk$bi", ui.Box { style: err_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
-                                        v.text("e", message, err_txt_st)
+                                    v.col_at("blk", bi, ui.Box { style: styles.err, w: ui.Sizing.Fill, h: ui.Sizing.Hug }) { mut v =>
+                                        v.text("e", message, styles.err_txt)
                                     }
                                 }
                             }
@@ -1213,16 +1385,16 @@ fn draw_document_pane(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
                     .Image { index, alt, dest } => {
                         let cap = if alt.is_empty() { dest } else { alt }
                         if index < s.image_assets.len() {
-                            draw_media_card(mut v, "blk$bi", s.image_assets[index], cap, pal)
+                            draw_media_card(mut v, bi, s.image_assets[index], cap, styles)
                         } else {
-                            draw_media_card(mut v, "blk$bi", MediaAsset.Pending, cap, pal)
+                            draw_media_card(mut v, bi, MediaAsset.Pending, cap, styles)
                         }
                     }
                     .Table { headers, rows } => {
-                        draw_table(mut v, "blk$bi", headers.view_of(), rows.view_of(), pal)
+                        draw_table(mut v, bi, headers.view_of(), rows.view_of(), styles)
                     }
                     .Rule => {
-                        v.rect("blk$bi", ui.Box { style: rule_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 } })
+                        v.col_at("blk", bi, ui.Box { style: styles.rule, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 } }) { mut _ => () }
                     }
                 }
             }
@@ -1310,10 +1482,30 @@ pub fn run_gui(move initial_state: ViewerState) -> u8 needs { ui.WindowHost, std
         loop {
             match move pump {
                 .Done => {
-                    if r.is_post_route() { break }
+                    if r.is_post_route() {
+                        if r.find_slot(ui.app.MAIN) is .Some(sl) {
+                            let leased = r.take_slot(sl)
+                            if move leased is .Some(lw) {
+                                defer r.restore_slot(sl, move lw)
+                                if sync_active_heading_from_scroll(mut s, lw.session.scene) {
+                                    lw.session.invalidate()
+                                }
+                            }
+                        }
+                        break
+                    }
                     if r.check_quit_after_step() {
                         clean = true
                         return 0u8
+                    }
+                    if r.find_slot(ui.app.MAIN) is .Some(sl) {
+                        let leased = r.take_slot(sl)
+                        if move leased is .Some(lw) {
+                            defer r.restore_slot(sl, move lw)
+                            if sync_active_heading_from_scroll(mut s, lw.session.scene) {
+                                lw.session.invalidate()
+                            }
+                        }
                     }
                     let qp = r.maybe_queue_quit()
                     if !(qp is .Done) {

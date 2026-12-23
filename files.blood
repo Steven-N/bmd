@@ -87,19 +87,20 @@ pub fn discover_markdown_files(root: str) -> Vec<DocFile> needs { std.sys.Fs } {
 /// Fuzzy-filter `files` by `query` using `pkg/fuzzy`, returning matching indices ordered by score.
 pub fn filter_file_indices(files: [DocFile], query: str) -> Vec<u64> {
     let trimmed = query.trim()
-    let indices = Vec.new<u64>()
     if trimmed.is_empty() {
+        let indices = Vec.with_capacity<u64>(files.len())
         for i in 0u64..files.len() {
             indices.push(i)
         }
         return indices
     }
-    let labels = Vec.new<str>()
+    let labels = Vec.with_capacity<str>(files.len())
     for i in 0u64..files.len() {
         labels.push(files[i].rel.clone())
     }
     let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
     let ranked = matcher.rank_lines(trimmed, labels.view_of(), 200u64, fuzzy.QueryMode.Fuzzy)
+    let indices = Vec.with_capacity<u64>(ranked.len())
     for r in ranked {
         indices.push(r.index)
     }

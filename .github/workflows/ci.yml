@@ -52,11 +52,11 @@ jobs:
           blood pkg fetch
           blood check
           blood test
-          blood lint doc.blood media.blood files.blood gui.blood main.blood bmd_tests.blood
+          blood lint doc.blood media.blood mermaid_scene.blood mermaid_layout.blood files.blood gui.blood main.blood bmd_tests.blood bench.blood
 
       - name: Build and smoke-test binary
         run: |
-          blood build bmd.main --opt 3 -o bmd
+          blood build bmd.main --opt 3 --lto thin -o bmd
           ls -lh bmd
           ./bmd --version
           ./bmd -t examples/demo.md > /dev/null
