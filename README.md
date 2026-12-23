@@ -83,43 +83,37 @@ bmd --mermaid diagram.mmd > diagram.svg
 
 ## Benchmarks
 
-Measured on Apple Silicon macOS using [`bench/bench.py`](bench/bench.py) across `examples/demo.md` (2.3 KB), `examples/stress.md` (15.1 KB: 6 Mermaid diagrams, 10 LaTeX equations, 9 code blocks, 24-row table), and a synthetic 454 KB document (30× `stress.md`).
+Measured on Apple M4 Pro (macOS 15.4.1, arm64) using [`bench/bench.py`](bench/bench.py) across `examples/demo.md` (2.3 KB), `examples/stress.md` (15.1 KB: 6 Mermaid diagrams, 10 LaTeX equations, 9 code blocks, 24-row table), and a synthetic 453 KB document (`mega.md`, 30× `stress.md`). Tool versions: `bmd 0.3.0`, `glow 3.1.0`, `rich 15.0.0` (Python 3.14, Pygments 2.21), `marked 18.4.4` (Node.js v25.6), and `python-markdown 3.11.4` (Python 3.14).
 
-### Terminal ANSI Rendering (median latency & peak RSS)
+### Terminal ANSI Rendering (median CLI latency & peak RSS)
 
 | Input | `bmd -t` (Blood) | `glow` (Go) | `rich` (Python) |
 | --- | ---: | ---: | ---: |
-| `demo.md` (2.3 KB) | **3.9 ms** (4.2 MB) | 20.6 ms (24.8 MB) | 66.1 ms (28.0 MB) |
-| `stress.md` (15.1 KB) | **3.0 ms** (4.3 MB) | 69.4 ms (37.2 MB) | 103.6 ms (30.5 MB) |
-| 454 KB mega doc | **3.9 ms** (5.5 MB) | 8,230.5 ms (153.5 MB) | 750.2 ms (62.9 MB) |
+| `demo.md` (2.3 KB) | **4.9 ms** (4.5 MB) | 27.3 ms (23.3 MB) | 88.1 ms (29.2 MB) |
+| `stress.md` (15.1 KB) | **5.4 ms** (4.8 MB) | 63.4 ms (28.5 MB) | 133.3 ms (33.0 MB) |
+| `mega.md` (453 KB) | **7.8 ms** (6.6 MB) | 1,264.0 ms (132.3 MB) | 851.4 ms (63.9 MB) |
 
-```mermaid
-xychart-beta
-    title "Terminal ANSI Latency on stress.md (15.1 KB, ms — lower is faster)"
-    x-axis ["bmd -t (Blood)", "glow (Go)", "rich (Python)"]
-    y-axis "Median Latency (ms)" 0 --> 115
-    bar [3.0, 69.4, 103.6]
-```
+![Terminal ANSI benchmark comparison](docs/bench-terminal.png)
 
-### HTML Export (median latency & peak RSS)
+### HTML Export (median CLI latency & peak RSS)
 
-`bmd --html` also lays out and inlines every Mermaid diagram as static SVG (1 / 6 / 180 SVGs respectively); `marked` and `python-markdown` emit HTML only.
+`bmd --html` also lays out and inlines every Mermaid diagram as static SVG (1 / 6 / 180 SVGs respectively) and converts LaTeX equations to MathML; `marked` and `python-markdown` emit HTML only.
 
 | Input | `bmd --html` (Blood + Mermaid SVG) | `marked` (Node.js) | `python-markdown` (Python) |
 | --- | ---: | ---: | ---: |
-| `demo.md` (2.3 KB) | **3.7 ms** (4.8 MB) | 59.1 ms (59.7 MB) | 39.6 ms (23.0 MB) |
-| `stress.md` (15.1 KB) | **3.7–5.2 ms** (5.1 MB) | 58.3 ms (59.6 MB) | 44.4 ms (23.7 MB) |
-| 454 KB mega doc | **8.9 ms** (10.7 MB) | 78.8 ms (86.0 MB) | 160.3 ms (32.9 MB) |
+| `demo.md` (2.3 KB) | **4.0 ms** (5.0 MB) | 76.1 ms (59.8 MB) | 51.5 ms (25.1 MB) |
+| `stress.md` (15.1 KB) | **6.1 ms** (5.3 MB) | 71.6 ms (61.8 MB) | 51.8 ms (24.1 MB) |
+| `mega.md` (453 KB) | **11.2 ms** (11.7 MB) | 90.9 ms (85.6 MB) | 173.3 ms (34.0 MB) |
 
-```mermaid
-xychart-beta
-    title "HTML Export Latency on 454 KB Document (ms — lower is faster)"
-    x-axis ["bmd --html", "marked (Node.js)", "python-markdown"]
-    y-axis "Median Latency (ms)" 0 --> 175
-    bar [8.9, 78.8, 160.3]
-```
+![HTML export benchmark comparison](docs/bench-html.png)
 
-Reproduce locally with `blood bench` (24 in-process microbenchmarks in `benches/bmd_bench.blood`, covering parse, Mermaid, math, HTML/ANSI, virtualized GUI first draw, scroll redraw, theme toggle, copy click, resize, and scroll-spy), `python3 bench/bench.py` for cross-tool CLI comparisons, or `python3 bench/stress_suite.py` for pathological complexity and scale suites.
+### Methodology & Fairness Notes
+
+- **Process startup vs. rendering work:** On small files, CLI wall-clock latency is dominated by runtime startup — on a 5-byte `# hi` file, medians are **4.3–4.4 ms** (`bmd`, mostly macOS GUI framework dynamic loading), **15.5 ms** (`glow`), **51.8 ms** (`python-markdown`), **64.8 ms** (`rich`), and **65.6 ms** (`marked` / Node.js, which is why `marked` measures ~72–76 ms on both `demo.md` and `stress.md`). Excluding startup (warm in-process on 453 KB `mega.md`): `bmd --html` takes **4.8 ms** (including 180 Mermaid SVGs + 300 MathML equations), V8-warm `marked` takes **9.4 ms** (HTML only), and `python-markdown` takes **126.3 ms**.
+- **Terminal syntax-highlighting scope:** In terminal mode (`-t`), `bmd` renders fenced code blocks in dim monospace (syntax highlighting runs in GUI mode) while converting LaTeX to Unicode math. By contrast, `glow` (Chroma + `glamour` per-character ANSI reflow, emitting 13.5 MB of ANSI bytes for `mega.md`) and `rich` (Pygments) highlight fenced code blocks — `mega.md` contains 540 fenced blocks (270 code, 180 Mermaid, 90 Math), which account for ~92% of `glow`'s time and ~26% of `rich`'s time.
+- **Pure-prose control (zero code blocks):** To isolate parser and ANSI layout throughput without syntax highlighters, we measured a 453 KB pure-prose Markdown document (headings, lists, blockquotes, tables, inline formatting, zero code fences): CLI medians were **6.1 ms** for `bmd -t`, **287.5 ms** for `glow`, and **638.1 ms** for `rich` (and even `glow -s notty` with all ANSI styling disabled takes **99.2 ms** on `mega.md` vs. `bmd -t`'s **7.8 ms** CLI / **1.5 ms** in-process).
+
+Reproduce locally with `blood bench` (24 in-process microbenchmarks in `benches/bmd_bench.blood`, covering parse, Mermaid, math, HTML/ANSI, virtualized GUI first draw, scroll redraw, theme toggle, copy click, resize, and scroll-spy), `python3 bench/bench.py` for cross-tool CLI comparisons, `python3 bench/plot_benchmarks.py` to regenerate the charts, or `python3 bench/stress_suite.py` for pathological complexity and scale suites.
 
 ---
 
