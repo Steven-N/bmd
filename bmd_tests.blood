@@ -549,3 +549,163 @@ test "lays out sequence, composite state, multi-shape graph LR, and structured f
         let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
     }
 }
+
+test "toggles gfm task checkboxes in source and persists to disk via pointer click" {
+    // Pure source-level toggle preserves every surrounding byte verbatim.
+    let s0 = "- [ ] First\n- [x] Second\n- [X] Third\n"
+    let r1 = toggle_task_checkbox_in_source(s0, 3u64)
+    assert r1 is .Some(p1) && p1.0 == "- [x] First\n- [x] Second\n- [X] Third\n" && p1.1 == md.TaskState.Checked
+    let r2 = toggle_task_checkbox_in_source(s0, 15u64)
+    assert r2 is .Some(p2) && p2.0 == "- [ ] First\n- [ ] Second\n- [X] Third\n" && p2.1 == md.TaskState.Unchecked
+    let r3 = toggle_task_checkbox_in_source(s0, 28u64)
+    assert r3 is .Some(p3) && p3.0 == "- [ ] First\n- [x] Second\n- [ ] Third\n" && p3.1 == md.TaskState.Unchecked
+    assert toggle_task_checkbox_in_source(s0, 0u64) is .None
+    assert toggle_task_checkbox_in_source(s0, 1u64) is .None
+    assert toggle_task_checkbox_in_source(s0, 999u64) is .None
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bmd_cb_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let md_path = tmp.join("tasks.md")?
+        let initial = "# Tasks\n\n- Top bullet\n  - Nested bullet\n    - Deep bullet\n  - [x] Done item\n  - [ ] Pending item\n\n1. First ordered\n2. Second ordered\n"
+        std.sys.write_text(md_path, initial)?
+
+        let state = ViewerState.from_source(
+            "tasks.md",
+            md_path.clone(),
+            initial.clone(),
+            ViewerOptions { dark: true, watch_enabled: true, defer_file_scan: false },
+            file_stamp(md_path),
+            Vec.new<DocFile>(),
+        )
+
+        // Find the unchecked task block index.
+        let unchecked_bi = Option<u64>.None
+        for bi in 0u64..state.doc.blocks.len() {
+            if state.doc.blocks[bi] is .ListItem { task: .Unchecked, .. } {
+                unchecked_bi = .Some(bi)
+            }
+        }
+        let .Some(target_bi) = unchecked_bi else { assert false }
+
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let sc = ui.Scene.open<GuiMsg>(512u64, 1120.0, 780.0)
+        sc.prefer(.Instant)
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+
+        let cb_id = ui.key("root")
+            .child("workspace")
+            .child("doc_scroll")
+            .child("doc_col")
+            .child("blk")
+            .index(target_bi)
+            .child("cb_wrap")
+            .child("cb")
+        let .Some(cb_rect) = sc.rect_of(cb_id) else { assert false }
+        let cx = cb_rect.x + cb_rect.w * 0.5
+        let cy = cb_rect.y + cb_rect.h * 0.5
+
+        // Click checkbox via real Scene pointer routing -> flips to [x] in memory and on disk.
+        sc.input_with(mut state, ui.Input.Move { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        sc.input_with(mut state, ui.Input.Down { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        sc.input_with(mut state, ui.Input.Up { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+
+        assert state.doc.blocks[target_bi] is .ListItem { task: .Checked, .. }
+        assert state.source.contains("- [x] Pending item")
+        let on_disk = std.sys.Fs.read_text(md_path)?
+        assert on_disk == state.source
+        assert state.stamp == file_stamp(md_path)
+
+        // Click again after stepping -> flips cleanly back to [ ].
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+        sc.input_with(mut state, ui.Input.Down { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        sc.input_with(mut state, ui.Input.Up { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        assert state.doc.blocks[target_bi] is .ListItem { task: .Unchecked, .. }
+        assert std.sys.Fs.read_text(md_path)? == initial
+    }
+}
+
+test "sidebar toggle icon button collapses and expands sidebar via pointer click" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("examples/demo.md")?
+        let state = ViewerState.from_source(
+            "demo.md",
+            "examples/demo.md",
+            move src,
+            ViewerOptions { dark: true, watch_enabled: false, defer_file_scan: false },
+            .None,
+            Vec.new<DocFile>(),
+        )
+        assert state.show_sidebar
+
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let sc = ui.Scene.open<GuiMsg>(512u64, 1120.0, 780.0)
+        sc.prefer(.Instant)
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+
+        // Click collapse toggle icon in sidebar header.
+        let close_id = ui.key("root").child("sidebar").child("sb_hdr").child("sb_toggle")
+        let .Some(cr) = sc.rect_of(close_id) else { assert false }
+        let cx = cr.x + cr.w * 0.5
+        let cy = cr.y + cr.h * 0.5
+        sc.input_with(mut state, ui.Input.Move { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        sc.input_with(mut state, ui.Input.Down { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        sc.input_with(mut state, ui.Input.Up { x: cx, y: cy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        assert !state.show_sidebar
+
+        // Re-step and click expand toggle icon in toolbar.
+        let _ = sc.step_outline_with(state, mut sh, ui.OutlineText {}, draw_viewer)
+        let open_id = ui.key("root").child("workspace").child("toolbar").child("left").child("sb_toggle")
+        let .Some(or) = sc.rect_of(open_id) else { assert false }
+        let ox = or.x + or.w * 0.5
+        let oy = or.y + or.h * 0.5
+        sc.input_with(mut state, ui.Input.Move { x: ox, y: oy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        sc.input_with(mut state, ui.Input.Down { x: ox, y: oy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        sc.input_with(mut state, ui.Input.Up { x: ox, y: oy }, draw_viewer) { mut s, move m, move c =>
+            let cmds = move c
+            handle_gui_msg(mut s, move m, mut cmds)
+            move cmds
+        }
+        assert state.show_sidebar
+    }
+}

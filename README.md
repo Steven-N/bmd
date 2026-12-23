@@ -14,7 +14,7 @@ Install the latest prebuilt release binary (macOS Apple Silicon, Linux x86_64, L
 curl -fsSL https://raw.githubusercontent.com/Steven-N/bmd/main/install.sh | sh
 ```
 
-The installer verifies the archive's SHA-256 checksum against `SHA256SUMS.txt` and places `bmd` in `~/.local/bin` (override with `BMD_INSTALL_DIR` or pin a release with `BMD_VERSION=v0.2.0`).
+The installer verifies the archive's SHA-256 checksum against `SHA256SUMS.txt` and places `bmd` in `~/.local/bin` (override with `BMD_INSTALL_DIR` or pin a release with `BMD_VERSION=v0.2.1`).
 
 Or grab a release tarball directly from [GitHub Releases](https://github.com/Steven-N/bmd/releases/latest), extract `bmd`, and put it on your `PATH`.
 
@@ -35,6 +35,7 @@ bmd examples/              # browse the included examples (demo, architecture, s
 - **LaTeX math** — Typesets `$$...$$`, ```` ```math ````, and ```` ```latex ```` blocks natively (fractions, integrals, sums, matrices, piecewise cases).
 - **Syntax highlighting** — Highlights fenced code blocks for Blood, Rust, Python, JS/TS, C, SQL, Shell, JSON, and Diff.
 - **Local images** — Displays local PNG, JPEG, WebP, GIF, and SVG images while blocking remote URLs under the offline policy.
+- **Interactive checklists & lists** — Click GFM task checkboxes (`- [ ]` / `- [x]`) right in the viewer to toggle them and atomically save the change back to disk; renders hierarchical nested bullets and aligned ordered lists.
 - **Live reload** — Watches the open file and refreshes automatically on save, including atomic save-and-rename from editors like Neovim, Helix, and VS Code.
 - **Files & outline sidebar** — Walks repositories respecting `.gitignore`, filters files with fuzzy search, highlights the active section as you scroll, jumps directly to headings from the Outline, and follows relative `.md` links with Back navigation.
 - **Terminal & export modes** — Print ANSI-styled Markdown to stdout (`-t`), export standalone HTML5 with inline Mermaid SVGs (`--html`), or render `.mmd` files to SVG (`--mermaid`).
@@ -126,7 +127,7 @@ Included under [`examples/`](examples/):
 
 ## Building from Source
 
-Requires the [Blood toolchain](https://github.com/anomalyco/blood) (`blood` 0.0.19) and Clang 16+.
+Requires the [Blood toolchain](https://github.com/anomalyco/blood) (`blood` 0.0.20) and Clang 16+.
 
 ```sh
 git clone https://github.com/Steven-N/bmd.git
@@ -153,8 +154,8 @@ On Linux, install the standard Wayland/X11 and text development libraries (`libw
 Releases are built and published automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml). Push a version tag to cut a release for macOS arm64, Linux x86_64, and Linux arm64:
 
 ```sh
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.2.1
+git push origin v0.2.1
 ```
 
 You can also trigger a build manually from the **Actions → Release** tab via `workflow_dispatch`.

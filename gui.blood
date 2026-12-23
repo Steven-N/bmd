@@ -14,6 +14,7 @@ pub enum GuiMsg {
     FilterChanged { query: str }
     OpenFile { path: str }
     ScrollToBlock { block_index: u64 }
+    ToggleTask { block_index: u64 }
     NavigateBack
     ReloadNow
     WatchTick
@@ -130,8 +131,12 @@ priv struct DocStyles {
     rule: ui.StyleId
     quote_box: ui.StyleId
     quote_rail: ui.StyleId
-    check_done: ui.StyleId
-    bullet: ui.StyleId
+    bullet_disc: ui.StyleId
+    bullet_ring: ui.StyleId
+    bullet_square: ui.StyleId
+    list_num: ui.StyleId
+    check_on: ui.StyleId
+    check_off: ui.StyleId
     err: ui.StyleId
     err_txt: ui.StyleId
     headings: [ui.StyleId; 5]
@@ -180,8 +185,40 @@ priv fn intern_doc_styles(mut v: ui.View<GuiMsg>, pal: Palette) -> DocStyles {
                 .with_pad_xy(14.0, 10.0)
         )
         quote_rail: v.style(ui.Style.plain().with_bg(pal.quote_bar).with_radius(2.0))
-        check_done: v.style(ui.Style.plain().with_color(pal.success).with_font(ui.Font.sized(14.0, ui.FACE_BOLD)))
-        bullet: v.style(ui.Style.plain().with_color(pal.accent).with_font(ui.Font.sized(14.0, ui.FACE_SEMIBOLD)))
+        bullet_disc: v.style(
+            ui.Style.plain()
+                .with_bg(pal.muted)
+                .with_corners(ui.CornerShape.Circle)
+        )
+        bullet_ring: v.style(
+            ui.Style.plain()
+                .with_border(1.4, pal.muted)
+                .with_corners(ui.CornerShape.Circle)
+        )
+        bullet_square: v.style(
+            ui.Style.plain()
+                .with_bg(pal.muted)
+                .with_radius(1.2)
+        )
+        list_num: v.style(
+            ui.Style.plain()
+                .with_color(pal.muted)
+                .with_font(ui.Font.aligned(14.5, ui.FACE_MEDIUM, ui.TextAlign.Right))
+        )
+        check_on: v.style(
+            ui.Style.plain()
+                .with_bg(pal.success)
+                .with_hover_opacity(0.88)
+                .with_radius(4.5)
+        )
+        check_off: v.style(
+            ui.Style.plain()
+                .with_bg(pal.surface)
+                .with_hover_bg(pal.accent_soft)
+                .with_border(1.5, pal.border)
+                .with_hover_border(pal.accent)
+                .with_radius(4.5)
+        )
         err
         err_txt
         headings: [
@@ -551,6 +588,64 @@ fn open_path_in_viewer(mut s: ViewerState, path: str, record_history: bool) need
     }
 }
 
+fn toggle_task_in_viewer(mut s: ViewerState, block_index: u64) needs { std.sys.Fs } {
+    if block_index >= s.doc.blocks.len() { return }
+    let mut_next = Option<md.TaskState>.None
+    let cb_byte = Option<u64>.None
+    if s.doc.blocks[block_index] is .ListItem { task, checkbox_byte, .. } {
+        match task {
+            .Checked => {
+                mut_next = .Some(.Unchecked)
+                cb_byte = checkbox_byte
+            }
+            .Unchecked => {
+                mut_next = .Some(.Checked)
+                cb_byte = checkbox_byte
+            }
+            .None => return
+        }
+    }
+    let .Some(next_task) = mut_next else { return }
+    if s.doc.blocks[block_index] is .ListItem { .. } {
+        let old = try {
+            std.Vec.replace(mut s.doc.blocks, block_index, DocBlock.Rule)?
+        } catch {
+            std.NotFound { .. } => return
+        }
+        if move old is .ListItem { depth, ordered, ordinal, checkbox_byte, text, runs, links, .. } {
+            let _ = try {
+                std.Vec.replace(mut s.doc.blocks, block_index, DocBlock.ListItem {
+                    depth
+                    ordered
+                    ordinal
+                    task: next_task
+                    checkbox_byte
+                    text: move text
+                    runs: move runs
+                    links: move links
+                })?
+            } catch {
+                std.NotFound { .. } => return
+            }
+        }
+    }
+    if cb_byte is .Some(off) {
+        if toggle_task_checkbox_in_source(s.source, off) is .Some(pair) {
+            s.source = move pair.0
+            if !s.current_path.is_empty() {
+                try {
+                    let src_bytes: [u8] = s.source
+                    std.sys.Fs.write_atomic(s.current_path, src_bytes)?
+                    s.stamp = file_stamp(s.current_path)
+                } catch {
+                    std.sys.IoError { .. } => s.status_note = "Read-only file"
+                }
+            }
+        }
+    }
+    s.doc_rev = s.doc_rev + 1u64
+}
+
 pub fn handle_gui_msg(mut s: ViewerState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.Fs } {
     match move msg {
         .ToggleTheme => {
@@ -581,6 +676,9 @@ pub fn handle_gui_msg(mut s: ViewerState, move msg: GuiMsg, mut cmds: ui.Cmds<Gu
             s.active_heading_block = .Some(block_index)
             s.pending_scroll_block = .Some(block_index)
             s.sidebar_rev = s.sidebar_rev + 1u64
+        }
+        .ToggleTask { block_index } => {
+            toggle_task_in_viewer(mut s, block_index)
         }
         .NavigateBack => {
             if !s.history.is_empty() {
@@ -1085,14 +1183,73 @@ fn draw_table(mut v: ui.View<GuiMsg>, bi: u64, headers: [TableCell], rows: [Tabl
     }
 }
 
+@derive(Copy, Eq)
+priv enum SidebarToggleKind {
+    Close
+    Open
+}
+
+@derive(Copy)
+priv struct ListItemMeta {
+    depth: u64
+    ordered: bool
+    ordinal: u64
+    task: md.TaskState
+    prev_is_list: bool
+    next_is_list: bool
+}
+
+fn draw_sidebar_toggle(mut v: ui.View<GuiMsg>, pal: Palette, kind: SidebarToggleKind) {
+    let icon_col = pal.muted
+    let glyph_key = if kind == SidebarToggleKind.Close { "sb_close" } else { "sb_open" }
+    v.col("sb_toggle", ui.Box {
+        style: v.style(
+            ui.Style.plain()
+                .with_hover_bg(pal.surface_alt)
+                .with_radius(6.0)
+        )
+        w: ui.Sizing.Fixed { pt: 28.0 }
+        h: ui.Sizing.Fixed { pt: 28.0 }
+        align: ui.Align.Center
+        justify: ui.Justify.Center
+    }) { mut v =>
+        v.stack("icon", ui.Box {
+            w: ui.Sizing.Fixed { pt: 16.0 }
+            h: ui.Sizing.Fixed { pt: 15.0 }
+        }) { mut v =>
+            v.rect("frame", ui.Box {
+                style: v.style(
+                    ui.Style.plain()
+                        .with_bg(ui.Color.clear())
+                        .with_border(1.5, icon_col)
+                        .with_radius(3.2)
+                )
+                w: ui.Sizing.Fixed { pt: 16.0 }
+                h: ui.Sizing.Fixed { pt: 15.0 }
+            })
+            v.canvas_static(glyph_key, ui.Size { w: 16.0, h: 15.0 }) { mut ctx =>
+                let st = ui.canvas.StrokeStyle {
+                    width: 1.5
+                    ink: icon_col
+                    caps: ui.CAP_ROUND
+                }
+                ctx.line(ui.canvas.Pt { x: 5.5, y: 1.2 }, ui.canvas.Pt { x: 5.5, y: 13.8 }, st)
+                if kind == SidebarToggleKind.Close {
+                    ctx.line(ui.canvas.Pt { x: 11.7, y: 4.8 }, ui.canvas.Pt { x: 9.1, y: 7.5 }, st)
+                    ctx.line(ui.canvas.Pt { x: 9.1, y: 7.5 }, ui.canvas.Pt { x: 11.7, y: 10.2 }, st)
+                } else {
+                    ctx.line(ui.canvas.Pt { x: 9.4, y: 4.8 }, ui.canvas.Pt { x: 12.0, y: 7.5 }, st)
+                    ctx.line(ui.canvas.Pt { x: 12.0, y: 7.5 }, ui.canvas.Pt { x: 9.4, y: 10.2 }, st)
+                }
+            }
+        }
+    }
+    v.on_click(.ToggleSidebar)
+}
+
 fn draw_toolbar(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
-    // Reserve leading gutter on macOS for native window traffic lights.
-    let bar_st = v.style(
-        ui.Style.plain()
-            .with_bg(pal.surface)
-            .with_border(1.0, pal.border)
-            .with_pad(ui.Insets { left: 80.0, top: 8.0, right: 14.0, bottom: 8.0 })
-    )
+    // When the sidebar is collapsed, reserve leading gutter on macOS for window traffic lights.
+    let left_pad: f32 = if s.show_sidebar { 16.0 } else { 80.0 }
     let btn_st = v.style(
         ui.Style.plain()
             .with_bg(pal.surface_alt)
@@ -1103,33 +1260,44 @@ fn draw_toolbar(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
             .with_pad_xy(10.0, 5.0)
             .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
     )
-    let title_st = v.style(
-        ui.Style.plain()
-            .with_color(pal.text)
-            .with_font(ui.Font.sized(13.5, ui.FACE_SEMIBOLD))
-    )
-    let meta_st = v.style(
-        ui.Style.plain()
-            .with_color(pal.muted)
-            .with_font(ui.Font.sized(11.5, ui.FACE_MONO))
-    )
 
     v.row("toolbar", ui.Box {
-        style: bar_st
+        style: v.style(
+            ui.Style.plain()
+                .with_bg(pal.surface)
+                .with_pad(ui.Insets { left: left_pad, top: 8.0, right: 14.0, bottom: 8.0 })
+        )
         w: ui.Sizing.Fill
         h: ui.Sizing.Fixed { pt: 46.0 }
         justify: .SpaceBetween
         align: .Center
     }) { mut v =>
         v.row("left", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: 8.0, align: .Center }) { mut v =>
-            let sb_lbl = if s.show_sidebar { "Hide Sidebar" } else { "Sidebar" }
-            v.button_styled("sb", sb_lbl, btn_st, .ToggleSidebar)
+            if !s.show_sidebar {
+                draw_sidebar_toggle(mut v, pal, SidebarToggleKind.Open)
+            }
             if !s.history.is_empty() {
                 v.button_styled("back", "← Back", btn_st, .NavigateBack)
             }
-            v.text("fname", s.title, title_st)
+            v.text(
+                "fname",
+                s.title,
+                v.style(
+                    ui.Style.plain()
+                        .with_color(pal.text)
+                        .with_font(ui.Font.sized(13.5, ui.FACE_SEMIBOLD))
+                ),
+            )
             if !s.status_note.is_empty() {
-                v.text("note", "· ${s.status_note}", meta_st)
+                v.text(
+                    "note",
+                    "· ${s.status_note}",
+                    v.style(
+                        ui.Style.plain()
+                            .with_color(pal.muted)
+                            .with_font(ui.Font.sized(11.5, ui.FACE_MONO))
+                    ),
+                )
             }
         }
         v.row("right", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -1143,12 +1311,6 @@ fn draw_toolbar(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
 }
 
 fn draw_sidebar(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
-    let side_st = v.style(
-        ui.Style.plain()
-            .with_bg(pal.sidebar_bg)
-            .with_border(1.0, pal.border)
-            .with_pad_all(10.0)
-    )
     let tab_active = v.style(
         ui.Style.plain()
             .with_bg(pal.accent_soft)
@@ -1169,6 +1331,7 @@ fn draw_sidebar(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
     )
     let item_st = v.style(
         ui.Style.plain()
+            .with_bg(ui.Color.clear())
             .with_hover_bg(pal.surface_alt)
             .with_color(pal.text)
             .with_radius(6.0)
@@ -1183,15 +1346,6 @@ fn draw_sidebar(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
             .with_pad_xy(8.0, 6.0)
             .with_font(ui.Font.sized(12.5, ui.FACE_SEMIBOLD))
     )
-    let field_st = v.style(
-        ui.Style.plain()
-            .with_bg(pal.bg)
-            .with_color(pal.text)
-            .with_border(1.0, pal.border)
-            .with_radius(6.0)
-            .with_pad_xy(8.0, 6.0)
-            .with_font(ui.Font.sized(12.5, ui.FACE_REGULAR))
-    )
     let muted_st = v.style(
         ui.Style.plain()
             .with_color(pal.muted)
@@ -1199,85 +1353,221 @@ fn draw_sidebar(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
     )
 
     v.col("sidebar", ui.Box {
-        style: side_st
+        style: v.style(ui.Style.plain().with_bg(pal.sidebar_bg))
         w: ui.Sizing.Fixed { pt: 256.0 }
         h: ui.Sizing.Fill
-        gap: 10.0
     }) { mut v =>
-        v.row("tabs", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
-            let files_st = if s.sidebar_tab == SidebarTab.Files { tab_active } else { tab_idle }
-            let outline_st = if s.sidebar_tab == SidebarTab.Outline { tab_active } else { tab_idle }
-            v.button_styled("tab_files", "Files (${s.files.len()})", files_st, .SelectTab { tab: .Files })
-            v.button_styled("tab_out", "Outline (${s.doc.headings.len()})", outline_st, .SelectTab { tab: .Outline })
+        // Top header bar reserves macOS traffic-light gutter on the left and anchors the collapse toggle on the right edge.
+        v.row("sb_hdr", ui.Box {
+            w: ui.Sizing.Fill
+            h: ui.Sizing.Fixed { pt: 46.0 }
+            pad: ui.Insets { left: 80.0, top: 8.0, right: 10.0, bottom: 8.0 }
+            justify: ui.Justify.End
+            align: ui.Align.Center
+        }) { mut v =>
+            draw_sidebar_toggle(mut v, pal, SidebarToggleKind.Close)
         }
 
-        if s.sidebar_tab == SidebarTab.Files {
-            v.field("filter", "Fuzzy filter files…", s.filter_query, ui.FieldSpec { style: field_st, h: ui.Sizing.Fixed { pt: 32.0 } }) { move q =>
-                GuiMsg.FilterChanged { query: move q }
+        v.col("sb_body", ui.Box {
+            w: ui.Sizing.Fill
+            h: ui.Sizing.Fill
+            gap: 10.0
+            pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 10.0 }
+        }) { mut v =>
+            v.row("tabs", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
+                let files_st = if s.sidebar_tab == SidebarTab.Files { tab_active } else { tab_idle }
+                let outline_st = if s.sidebar_tab == SidebarTab.Outline { tab_active } else { tab_idle }
+                v.button_styled("tab_files", "Files (${s.files.len()})", files_st, .SelectTab { tab: .Files })
+                v.button_styled("tab_out", "Outline (${s.doc.headings.len()})", outline_st, .SelectTab { tab: .Outline })
             }
-            v.scroll("file_list", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-                v.col_rev("file_col", s.sidebar_rev, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 3.0 }) { mut v =>
-                    if s.filtered_files.is_empty() {
-                        v.text("empty", if s.files_pending { "Scanning…" } else { "No Markdown files" }, muted_st)
-                    } else {
-                        for fi in 0u64..s.filtered_files.len() {
-                            let idx = s.filtered_files[fi]
-                            if idx < s.files.len() {
-                                let f = s.files[idx]
-                                let st = if f.path == s.current_path { item_active } else { item_st }
-                                let target = f.path.clone()
-                                v.button_box("f$fi", f.rel, ui.Sizing.Fill, ui.Sizing.Hug, st, .OpenFile { path: move target })
+
+            if s.sidebar_tab == SidebarTab.Files {
+                v.field(
+                    "filter",
+                    "Fuzzy filter files…",
+                    s.filter_query,
+                    ui.FieldSpec {
+                        style: v.style(
+                            ui.Style.plain()
+                                .with_bg(pal.bg)
+                                .with_color(pal.text)
+                                .with_border(1.0, pal.border)
+                                .with_radius(6.0)
+                                .with_pad_xy(8.0, 6.0)
+                                .with_font(ui.Font.sized(12.5, ui.FACE_REGULAR))
+                        )
+                        h: ui.Sizing.Fixed { pt: 32.0 }
+                    },
+                ) { move q =>
+                    GuiMsg.FilterChanged { query: move q }
+                }
+                v.scroll("file_list", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                    v.col_rev("file_col", s.sidebar_rev, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 3.0 }) { mut v =>
+                        if s.filtered_files.is_empty() {
+                            v.text("empty", if s.files_pending { "Scanning…" } else { "No Markdown files" }, muted_st)
+                        } else {
+                            for fi in 0u64..s.filtered_files.len() {
+                                let idx = s.filtered_files[fi]
+                                if idx < s.files.len() {
+                                    let f = s.files[idx]
+                                    let st = if f.path == s.current_path { item_active } else { item_st }
+                                    let target = f.path.clone()
+                                    v.button_box("f$fi", f.rel, ui.Sizing.Fill, ui.Sizing.Hug, st, .OpenFile { path: move target })
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                v.scroll("outline_list", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                    v.col_rev("outline_col", s.sidebar_rev, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 3.0 }) { mut v =>
+                        if s.doc.headings.is_empty() {
+                            v.text("empty", "No headings", muted_st)
+                        } else {
+                            // Pre-intern per-level idle/active heading styles once per sidebar rebuild.
+                            let zst = ui.StyleId.none()
+                            let idle_lvl: [ui.StyleId; 6] = [zst, zst, zst, zst, zst, zst]
+                            let act_lvl: [ui.StyleId; 6] = [zst, zst, zst, zst, zst, zst]
+                            for hi in 0u64..s.doc.headings.len() {
+                                let h = s.doc.headings[hi]
+                                let is_active = match s.active_heading_block {
+                                    .Some(ab) => ab == h.block_index
+                                    .None => false
+                                }
+                                let lv_ix = if h.level <= 1u64 { 0u64 } else if h.level >= 6u64 { 5u64 } else { h.level - 1u64 }
+                                let cached = if is_active { act_lvl[lv_ix] } else { idle_lvl[lv_ix] }
+                                let h_btn_st = if !cached.is_none() {
+                                    cached
+                                } else {
+                                    let indent = (lv_ix.to_f64() * 12.0).to_f32()
+                                    let made = v.style(
+                                        ui.Style.plain()
+                                            .with_bg(if is_active { pal.accent_soft } else { ui.Color.clear() })
+                                            .with_hover_bg(pal.surface_alt)
+                                            .with_color(if is_active { pal.accent } else if h.level <= 2u64 { pal.text } else { pal.muted })
+                                            .with_radius(6.0)
+                                            .with_pad(ui.Insets { left: 8.0 + indent, top: 5.0, right: 8.0, bottom: 5.0 })
+                                            .with_font(ui.Font.sized(
+                                                if h.level == 1u64 { 13.0 } else { 12.0 },
+                                                if is_active || h.level <= 2u64 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR },
+                                            ))
+                                    )
+                                    if is_active { act_lvl[lv_ix] = made } else { idle_lvl[lv_ix] = made }
+                                    made
+                                }
+                                v.button_box(
+                                    "h$hi",
+                                    h.title,
+                                    ui.Sizing.Fill,
+                                    ui.Sizing.Hug,
+                                    h_btn_st,
+                                    .ScrollToBlock { block_index: h.block_index },
+                                )
                             }
                         }
                     }
                 }
             }
-        } else {
-            v.scroll("outline_list", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-                v.col_rev("outline_col", s.sidebar_rev, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 3.0 }) { mut v =>
-                    if s.doc.headings.is_empty() {
-                        v.text("empty", "No headings", muted_st)
-                    } else {
-                        // Pre-intern per-level idle/active heading styles once per sidebar rebuild.
-                        let zst = ui.StyleId.none()
-                        let idle_lvl: [ui.StyleId; 6] = [zst, zst, zst, zst, zst, zst]
-                        let act_lvl: [ui.StyleId; 6] = [zst, zst, zst, zst, zst, zst]
-                        for hi in 0u64..s.doc.headings.len() {
-                            let h = s.doc.headings[hi]
-                            let is_active = match s.active_heading_block {
-                                .Some(ab) => ab == h.block_index
-                                .None => false
+        }
+    }
+}
+
+fn draw_list_item(
+    mut v: ui.View<GuiMsg>,
+    bi: u64,
+    meta: ListItemMeta,
+    text: str,
+    links: [str],
+    current_path: str,
+    styles: DocStyles,
+) {
+    let top_pad: f32 = if meta.prev_is_list { 0.0 } else { 4.0 }
+    let bot_pad: f32 = if meta.next_is_list { 0.0 } else { 6.0 }
+    let base_indent = (meta.depth.to_f64() * 22.0).to_f32()
+
+    match meta.task {
+        .Checked | .Unchecked => {
+            let is_checked = meta.task == md.TaskState.Checked
+            let cb_st = if is_checked { styles.check_on } else { styles.check_off }
+            v.row_at("blk", bi, ui.Box {
+                w: ui.Sizing.Fill
+                h: ui.Sizing.Hug
+                gap: 10.0
+                pad: ui.Insets { left: 2.0 + base_indent, top: top_pad, right: 0.0, bottom: bot_pad }
+            }) { mut v =>
+                v.col("cb_wrap", ui.Box {
+                    w: ui.Sizing.Fixed { pt: 16.0 }
+                    h: ui.Sizing.Hug
+                    pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 }
+                }) { mut v =>
+                    v.stack("cb", ui.Box {
+                        style: cb_st
+                        w: ui.Sizing.Fixed { pt: 16.0 }
+                        h: ui.Sizing.Fixed { pt: 16.0 }
+                    }) { mut v =>
+                        if is_checked {
+                            v.canvas_static("chk", ui.Size { w: 16.0, h: 16.0 }) { mut ctx =>
+                                let st = ui.canvas.StrokeStyle {
+                                    width: 2.0
+                                    ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+                                    caps: ui.CAP_ROUND
+                                }
+                                ctx.line(ui.canvas.Pt { x: 3.6, y: 8.3 }, ui.canvas.Pt { x: 6.7, y: 11.4 }, st)
+                                ctx.line(ui.canvas.Pt { x: 6.7, y: 11.4 }, ui.canvas.Pt { x: 12.5, y: 4.9 }, st)
                             }
-                            let lv_ix = if h.level <= 1u64 { 0u64 } else if h.level >= 6u64 { 5u64 } else { h.level - 1u64 }
-                            let cached = if is_active { act_lvl[lv_ix] } else { idle_lvl[lv_ix] }
-                            let h_btn_st = if !cached.is_none() {
-                                cached
-                            } else {
-                                let indent = (lv_ix.to_f64() * 12.0).to_f32()
-                                let made = v.style(
-                                    ui.Style.plain()
-                                        .with_bg(if is_active { pal.accent_soft } else { ui.Color.clear() })
-                                        .with_hover_bg(pal.surface_alt)
-                                        .with_color(if is_active { pal.accent } else if h.level <= 2u64 { pal.text } else { pal.muted })
-                                        .with_radius(6.0)
-                                        .with_pad(ui.Insets { left: 8.0 + indent, top: 5.0, right: 8.0, bottom: 5.0 })
-                                        .with_font(ui.Font.sized(
-                                            if h.level == 1u64 { 13.0 } else { 12.0 },
-                                            if is_active || h.level <= 2u64 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR },
-                                        ))
-                                )
-                                if is_active { act_lvl[lv_ix] = made } else { idle_lvl[lv_ix] = made }
-                                made
-                            }
-                            v.button_box(
-                                "h$hi",
-                                h.title,
-                                ui.Sizing.Fill,
-                                ui.Sizing.Hug,
-                                h_btn_st,
-                                .ScrollToBlock { block_index: h.block_index },
-                            )
                         }
+                    }
+                    v.on_click(.ToggleTask { block_index: bi })
+                }
+                v.col("body", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+                    v.text("t", text, styles.body)
+                    draw_link_pills(mut v, "links", current_path, links, styles)
+                }
+            }
+        }
+        .None => {
+            if meta.ordered {
+                v.row_at("blk", bi, ui.Box {
+                    w: ui.Sizing.Fill
+                    h: ui.Sizing.Hug
+                    gap: 8.0
+                    pad: ui.Insets { left: 2.0 + base_indent, top: top_pad, right: 0.0, bottom: bot_pad }
+                }) { mut v =>
+                    v.text_box("m", "${meta.ordinal}.", ui.Sizing.Fixed { pt: 24.0 }, ui.Sizing.Hug, styles.list_num)
+                    v.col("body", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+                        v.text("t", text, styles.body)
+                        draw_link_pills(mut v, "links", current_path, links, styles)
+                    }
+                }
+            } else {
+                let (dot_st, dot_sz, dot_top): (ui.StyleId, f32, f32) = if meta.depth == 0u64 {
+                    (styles.bullet_disc, 5.5, 7.5)
+                } else if meta.depth == 1u64 {
+                    (styles.bullet_ring, 5.5, 7.5)
+                } else {
+                    (styles.bullet_square, 4.5, 8.0)
+                }
+                v.row_at("blk", bi, ui.Box {
+                    w: ui.Sizing.Fill
+                    h: ui.Sizing.Hug
+                    gap: 8.0
+                    pad: ui.Insets { left: 10.0 + base_indent, top: top_pad, right: 0.0, bottom: bot_pad }
+                }) { mut v =>
+                    v.col("dot_wrap", ui.Box {
+                        w: ui.Sizing.Fixed { pt: 10.0 }
+                        h: ui.Sizing.Hug
+                        align: ui.Align.Center
+                        pad: ui.Insets { left: 0.0, top: dot_top, right: 0.0, bottom: 0.0 }
+                    }) { mut v =>
+                        v.rect("dot", ui.Box {
+                            style: dot_st
+                            w: ui.Sizing.Fixed { pt: dot_sz }
+                            h: ui.Sizing.Fixed { pt: dot_sz }
+                        })
+                    }
+                    v.col("body", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+                        v.text("t", text, styles.body)
+                        draw_link_pills(mut v, "links", current_path, links, styles)
                     }
                 }
             }
@@ -1296,12 +1586,16 @@ fn draw_document_pane(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
             w: ui.Sizing.Fill
             h: ui.Sizing.Hug
             max_w: 840.0
-            gap: 14.0
+            gap: 7.0
         }) { mut v =>
             let styles = intern_doc_styles(mut v, pal)
             let math_seen: u64 = 0u64
+            let n_blocks = s.doc.blocks.len()
 
-            for bi in 0u64..s.doc.blocks.len() {
+            for bi in 0u64..n_blocks {
+                let prev_is_list = bi > 0u64 && (s.doc.blocks[bi - 1u64] is .ListItem { .. })
+                let next_is_list = bi + 1u64 < n_blocks && (s.doc.blocks[bi + 1u64] is .ListItem { .. })
+                let block_top: f32 = if bi > 0u64 && !prev_is_list { 6.0 } else { 0.0 }
                 match s.doc.blocks[bi] {
                     .Heading { level, text, .. } => {
                         let h_idx = if level <= 1u64 { 0u64 } else if level >= 5u64 { 4u64 } else { level - 1u64 }
@@ -1310,7 +1604,7 @@ fn draw_document_pane(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
                             w: ui.Sizing.Fill
                             h: ui.Sizing.Hug
                             gap: 8.0
-                            pad: ui.Insets { left: 0.0, top: if level <= 2u64 { 10.0 } else { 6.0 }, right: 0.0, bottom: 2.0 }
+                            pad: ui.Insets { left: 0.0, top: if level <= 2u64 { 14.0 } else { 10.0 }, right: 0.0, bottom: 4.0 }
                         }) { mut v =>
                             v.text("h", text, h_st)
                             if level <= 2u64 {
@@ -1320,7 +1614,12 @@ fn draw_document_pane(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
                     }
                     .Paragraph { text, links, quote_depth, .. } => {
                         if quote_depth > 0u64 {
-                            v.row_at("blk", bi, ui.Box { style: styles.quote_box, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 12.0 }) { mut v =>
+                            v.row_at("blk", bi, ui.Box {
+                                style: styles.quote_box
+                                w: ui.Sizing.Fill
+                                h: ui.Sizing.Hug
+                                gap: 12.0
+                            }) { mut v =>
                                 v.rect("rail", ui.Box { style: styles.quote_rail, w: ui.Sizing.Fixed { pt: 4.0 }, h: ui.Sizing.Fill })
                                 v.col("qbody", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
                                     v.text("p", text, styles.quote_txt)
@@ -1328,32 +1627,27 @@ fn draw_document_pane(s: ViewerState, mut v: ui.View<GuiMsg>, pal: Palette) {
                                 }
                             }
                         } else {
-                            v.col_at("blk", bi, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
+                            v.col_at("blk", bi, ui.Box {
+                                w: ui.Sizing.Fill
+                                h: ui.Sizing.Hug
+                                gap: 6.0
+                                pad: ui.Insets { left: 0.0, top: block_top, right: 0.0, bottom: 2.0 }
+                            }) { mut v =>
                                 v.text("p", text, styles.body)
                                 draw_link_pills(mut v, "links", s.current_path, links.view_of(), styles)
                             }
                         }
                     }
                     .ListItem { depth, ordered, ordinal, task, text, links, .. } => {
-                        let indent = (depth.to_f64() * 20.0).to_f32()
-                        let marker = match task {
-                            .Checked => "☑"
-                            .Unchecked => "☐"
-                            .None => if ordered { "${ordinal}." } else { "•" }
-                        }
-                        let m_st = if task == md.TaskState.Checked { styles.check_done } else { styles.bullet }
-                        v.row_at("blk", bi, ui.Box {
-                            w: ui.Sizing.Fill
-                            h: ui.Sizing.Hug
-                            gap: 10.0
-                            pad: ui.Insets { left: indent + 6.0, top: 0.0, right: 0.0, bottom: 0.0 }
-                        }) { mut v =>
-                            v.text_box("m", marker, ui.Sizing.Fixed { pt: 22.0 }, ui.Sizing.Hug, m_st)
-                            v.col("body", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
-                                v.text("t", text, styles.body)
-                                draw_link_pills(mut v, "links", s.current_path, links.view_of(), styles)
-                            }
-                        }
+                        draw_list_item(
+                            mut v,
+                            bi,
+                            ListItemMeta { depth, ordered, ordinal, task, prev_is_list, next_is_list },
+                            text,
+                            links.view_of(),
+                            s.current_path,
+                            styles,
+                        )
                     }
                     .Code { lang, raw, lines } => {
                         draw_code_block(mut v, bi, lang, raw, lines.view_of(), styles)
@@ -1417,12 +1711,15 @@ pub fn draw_viewer(s: ViewerState, mut v: ui.View<GuiMsg>) {
     v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { cmd: true }, .Quit)
     v.key(ui.KeyIn.Backspace, ui.Mods {}, .NavigateBack)
 
-    v.col("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-        draw_toolbar(s, mut v, pal)
-        v.row("workspace", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-            if s.show_sidebar {
-                draw_sidebar(s, mut v, pal)
-            }
+    let sep_st = v.style(ui.Style.plain().with_bg(pal.border))
+    v.row("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+        if s.show_sidebar {
+            draw_sidebar(s, mut v, pal)
+            v.rect("sb_sep", ui.Box { style: sep_st, w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fill })
+        }
+        v.col("workspace", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            draw_toolbar(s, mut v, pal)
+            v.rect("tb_sep", ui.Box { style: sep_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 1.0 } })
             draw_document_pane(s, mut v, pal)
         }
     }

@@ -1,6 +1,6 @@
 Package {
     name: "bmd"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "bmd.main"
     caps: [.Fs, .Env, .Stdio, .Clock]
     deps: [

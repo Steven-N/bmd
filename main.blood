@@ -1,6 +1,6 @@
 namespace bmd
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.2.1"
 
 @derive(Copy, Eq)
 pub enum OutputMode {

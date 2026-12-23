@@ -51,6 +51,7 @@ pub enum DocBlock {
         ordered: bool
         ordinal: u64
         task: md.TaskState
+        checkbox_byte: Option<u64>
         text: str
         runs: Vec<InlineRun>
         links: Vec<str>
@@ -421,8 +422,52 @@ fn parse_cell_plain(mut inlines: md.Inlines, mut scratch: std.bytes.Bytes, raw_c
     bytes_trimmed_to_str(scratch.view_of())
 }
 
+@inline
+fn find_task_checkbox_byte(src: [u8], start: u64, end: u64) -> Option<u64> {
+    let limit = if end < src.len() { end } else { src.len() }
+    let i = start
+    while i + 2u64 < limit {
+        let c = src[i]
+        if c == '\n' || c == '\r' { break }
+        if c == '[' && src[i + 2u64] == ']' {
+            let inner = src[i + 1u64]
+            if inner == ' ' || inner == 'x' || inner == 'X' {
+                return .Some(i + 1u64)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Toggle a GFM task list marker (`[ ]` <-> `[x]`) at exact `byte_offset` in `src`,
+/// preserving every other byte of the document verbatim.
+pub fn toggle_task_checkbox_in_source(src: str, byte_offset: u64) -> Option<(str, md.TaskState)> {
+    let b: [u8] = src
+    if byte_offset == 0u64 || byte_offset + 1u64 >= b.len() {
+        return .None
+    }
+    if b[byte_offset - 1u64] != '[' || b[byte_offset + 1u64] != ']' {
+        return .None
+    }
+    let cur = b[byte_offset]
+    let (rep, next_state): (u8, md.TaskState) = if cur == ' ' {
+        ('x', md.TaskState.Checked)
+    } else if cur == 'x' || cur == 'X' {
+        (' ', md.TaskState.Unchecked)
+    } else {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    out.push_bytes(b[0u64..byte_offset])
+    out.push_byte(rep)
+    out.push_bytes(b[(byte_offset + 1u64)..b.len()])
+    .Some((std.bytes.Bytes.into_str_lossy(move out), next_state))
+}
+
 /// Parse a Markdown document into renderable blocks, pre-lexed code, Mermaid/LaTeX nodes, and TOC.
 pub fn parse_document(src: str) -> Document {
+    let src_bytes: [u8] = src
     let blocks = Vec.with_capacity<DocBlock>(64u64)
     let headings = Vec.with_capacity<HeadingEntry>(16u64)
     let mermaid_count: u64 = 0u64
@@ -435,13 +480,15 @@ pub fn parse_document(src: str) -> Document {
     let cur_ordered = false
     let cur_ordinal: u64 = 0u64
     let cur_task = md.TaskState.None
+    let cur_checkbox_byte = Option<u64>.None
     let item_has_para = false
 
     md.parse_events(src, md.Flavor.Document) { batch, mut inlines =>
         let col = InlineCollector.new()
         let cell_buf = std.bytes.Bytes.with_capacity(128u64)
         let row_spans = Vec.with_capacity<md.Span>(16u64)
-        for ev in batch.events {
+        for ei in 0u64..batch.events.len() {
+            let ev = batch.events[ei]
             match ev {
                 .Quote { count } => {
                     quote_depth = quote_depth + count
@@ -456,6 +503,12 @@ pub fn parse_document(src: str) -> Document {
                     in_list_item = true
                     item_has_para = false
                     cur_task = task
+                    cur_checkbox_byte = if task == md.TaskState.None || ei >= batch.sources.len() {
+                        Option<u64>.None
+                    } else {
+                        let sp = batch.sources[ei]
+                        find_task_checkbox_byte(src_bytes, sp.start, sp.end)
+                    }
                     match kind {
                         .Bullet => {
                             cur_ordered = false
@@ -470,11 +523,13 @@ pub fn parse_document(src: str) -> Document {
                 .EndItem => {
                     in_list_item = false
                     item_has_para = false
+                    cur_checkbox_byte = .None
                 }
                 .EndList { count, .. } => {
                     list_depth = if list_depth > count { list_depth - count } else { 0u64 }
                     in_list_item = false
                     item_has_para = false
+                    cur_checkbox_byte = .None
                 }
                 .Heading { level, text } => {
                     let slice = text.slice(batch.text)
@@ -516,6 +571,7 @@ pub fn parse_document(src: str) -> Document {
                                 ordered: cur_ordered
                                 ordinal: cur_ordinal
                                 task: cur_task
+                                checkbox_byte: cur_checkbox_byte
                                 text: move plain
                                 runs: Vec.new<InlineRun>()
                                 links: Vec.new<str>()
@@ -553,6 +609,7 @@ pub fn parse_document(src: str) -> Document {
                                     ordered: cur_ordered
                                     ordinal: cur_ordinal
                                     task: cur_task
+                                    checkbox_byte: cur_checkbox_byte
                                     text: move plain
                                     runs: Vec.new<InlineRun>()
                                     links: move links
