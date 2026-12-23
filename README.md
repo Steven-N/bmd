@@ -20,7 +20,7 @@ Written in [Blood](https://github.com/anomalyco/blood) · Single ~4.6 MB binary 
 curl -fsSL https://raw.githubusercontent.com/Steven-N/bmd/main/install.sh | sh
 ```
 
-Installs the latest SHA-256-verified binary (`macos-arm64`, `linux-x86_64`, `linux-arm64`) to `~/.local/bin` — override with `BMD_INSTALL_DIR` / `BMD_VERSION`, or download directly from [Releases](https://github.com/Steven-N/bmd/releases/latest).
+Installs the latest SHA-256-verified binary (`macos-arm64` full GUI + CLI; `linux-x86_64` and `linux-arm64` CLI-only `-t` / `--html` / `--mermaid` pending [anomalyco/blood#229](https://github.com/anomalyco/blood/issues/229)) to `~/.local/bin` — override with `BMD_INSTALL_DIR` / `BMD_VERSION`, or download directly from [Releases](https://github.com/Steven-N/bmd/releases/latest).
 
 ## Usage
 
@@ -88,7 +88,7 @@ Tool versions: `bmd 0.3.0`, `glow 3.1.0`, `rich 15.0.0` (Python 3.14, Pygments 2
 
 ## Build from Source
 
-Requires [Blood](https://github.com/anomalyco/blood) (`0.0.20`) and Clang 16+ (plus standard Wayland/X11/FreeType dev packages on Linux):
+Requires [Blood](https://github.com/anomalyco/blood) (`0.0.20`) and Clang 16+ (on Linux, install `clang` only for headless/CLI builds until [anomalyco/blood#229](https://github.com/anomalyco/blood/issues/229) is fixed):
 
 ```sh
 git clone https://github.com/Steven-N/bmd.git && cd bmd

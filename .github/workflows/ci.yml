@@ -15,7 +15,7 @@ jobs:
       matrix:
         include:
           - name: macos-arm64
-            os: macos-15
+            os: macos-26
           - name: linux-x86_64
             os: ubuntu-24.04
 
@@ -24,22 +24,15 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
+          # Install only clang (headless stubs) until upstream anomalyco/blood#229 fixes
+          # pkg/ui/linux/ui_linux.h UI_LINUX_DEP_LIB (__asm__) under -fno-gnu-inline-asm.
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang \
-            libwayland-dev \
-            libxkbcommon-dev \
-            libxcb1-dev \
-            libxcb-randr0-dev \
-            libharfbuzz-dev \
-            libfontconfig1-dev \
-            libfreetype-dev \
-            libdbus-1-dev
+          sudo apt-get install -y --no-install-recommends clang
 
       - name: Install Blood toolchain
         run: |
