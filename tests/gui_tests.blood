@@ -965,3 +965,22 @@ Trailing prose chunk after interactive cards.
         step_viewer(state, mut sh, mut sc)
     }
 }
+
+test "embedded app icon renders to transparent-corner RGBA8 pixels" {
+    let .Ok(icon) = render_app_icon_rgba(256u64) else { assert false }
+    assert icon.width == 256u64 && icon.height == 256u64
+    let px = icon.pixels.view_of()
+    assert px.len() == 256u64 * 256u64 * 4u64
+    // All four outer corners must be transparent (macOS squircle safe-area margin).
+    assert px[3u64] == 0u8
+    assert px[(255u64) * 4u64 + 3u64] == 0u8
+    assert px[(255u64 * 256u64) * 4u64 + 3u64] == 0u8
+    assert px[(255u64 * 256u64 + 255u64) * 4u64 + 3u64] == 0u8
+    // Center interior & M / arrow glyphs must be fully opaque.
+    let center_a = px[(128u64 * 256u64 + 128u64) * 4u64 + 3u64]
+    let m_stem_r = px[(128u64 * 256u64 + 64u64) * 4u64]
+    let arrow_b = px[(128u64 * 256u64 + 175u64) * 4u64 + 2u64]
+    assert center_a == 255u8
+    assert m_stem_r > 200u8
+    assert arrow_b > 200u8
+}

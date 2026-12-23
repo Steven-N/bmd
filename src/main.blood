@@ -214,7 +214,7 @@ fn load_input_text(cfg: CliConfig) -> Result<(str, str, str, Vec<DocFile>, bool)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, ui.WindowHost, AppIconHost } {
         let raw_args = std.os.args()
         let cfg = match parse_cli_args(raw_args.view_of()) {
             .Ok(c) => move c

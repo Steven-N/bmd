@@ -19,7 +19,7 @@ priv fn sync_main_scroll_spy(mut s: ViewerState, mut r: ui.app.Runner<ui.app.Mai
 /// Run the native desktop window using `ui.app.Runner`, uploading local images on demand,
 /// applying Outline jump scrolls, deferring sibling file scans past first paint,
 /// and polling `std.sys.Fs.lstat` on a 250ms timer when live watch is enabled.
-pub fn run_gui(move initial_state: ViewerState) -> u8 needs { ui.WindowHost, std.sys.Fs } {
+pub fn run_gui(move initial_state: ViewerState) -> u8 needs { ui.WindowHost, std.sys.Fs, AppIconHost } {
     let r = ui.app.Runner.open<ui.app.Main, GuiMsg>()
     defer r.close()
     let s = move initial_state
@@ -56,6 +56,7 @@ pub fn run_gui(move initial_state: ViewerState) -> u8 needs { ui.WindowHost, std
                 return 2u8
             }
             opened = true
+            install_app_icon()
         }
 
         if s.images_dirty {

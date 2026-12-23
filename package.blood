@@ -15,4 +15,20 @@ Package {
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]
+    ffi: .Some { value: Ffi {
+        symbols: ["bmd_set_app_icon_rgba"]
+        macos: Link {
+            c_sources: ["src/native/icon_mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit", "CoreGraphics"]
+        }
+        linux: Link {
+            c_sources: ["src/native/icon_stub.c"]
+            c_flags: ["-std=c23"]
+        }
+        windows: Link {
+            c_sources: ["src/native/icon_stub.c"]
+            c_flags: ["-std=c23"]
+        }
+    } }
 }

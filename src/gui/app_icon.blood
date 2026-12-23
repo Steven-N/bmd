@@ -1,0 +1,44 @@
+namespace bmd
+
+priv const APP_ICON_SVG: str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e2736"/>
+      <stop offset="100%" stop-color="#0d1117"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6cb6ff"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+  </defs>
+  <rect x="24" y="24" width="208" height="208" rx="46" ry="46" fill="url(#bg)" stroke="#303b4d" stroke-width="3"/>
+  <rect x="27" y="27" width="202" height="202" rx="43" ry="43" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="2"/>
+  <path d="M56 170 L56 86 L73 86 L94 118 L115 86 L132 86 L132 170 L116 170 L116 114 L94 146 L72 114 L72 170 Z" fill="#f0f6fc"/>
+  <path d="M167 86 L183 86 L183 136 L200 136 L175 170 L150 136 L167 136 Z" fill="url(#accent)"/>
+</svg>"##
+
+extern service AppIconHost {
+    fn set_rgba(rgba: [u8], w: u32, h: u32) = "bmd_set_app_icon_rgba"
+}
+
+/// Rasterize the embedded `bmd` application icon SVG to a transparent straight-RGBA8 buffer.
+pub fn render_app_icon_rgba(size: u64) -> Result<RasterImage, str> {
+    let raw: [u8] = APP_ICON_SVG
+    try {
+        let surf = svg.render(raw, size, size)?
+        .Ok(RasterImage {
+            width: surf.width
+            height: surf.height
+            pixels: move surf.pixels
+        })
+    } catch {
+        e => .Err("icon svg render failed: ${svg.error_message(e)}")
+    }
+}
+
+/// Set the macOS Dock / Cmd+Tab icon at runtime so bare CLI invocations don't show the generic "exec" icon.
+priv fn install_app_icon() needs { AppIconHost } {
+    if render_app_icon_rgba(512u64) is .Ok(icon) {
+        AppIconHost.set_rgba(icon.pixels.view_of(), icon.width.to_u32(), icon.height.to_u32())
+    }
+}
